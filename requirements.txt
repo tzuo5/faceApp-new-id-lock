@@ -1,0 +1,22 @@
+# Gradio itself is provided by Hugging Face Spaces (pinned via `sdk_version: 5.50.0` in README.md).
+# These are the runtime dependencies of FaceFusion 3.10.1 (headless mode) plus the Space UI.
+# The enhanced runtime modules are embedded in `facefusion_patches.py`; temporal consistency,
+# identity lock, enhancer restoration, parser occlusion masks and ONNX Runtime inference need no
+# extra packages. The diffusion packages below are required for the optional `diffusion_identity`
+# and `diffusion_restoration` models; those models are only exposed in the UI when
+# `FACEFUSION_DIFFUSION_MODEL_PATH` points to an existing local model directory as well.
+spaces
+numpy==2.5.5
+onnx==1.23.2
+onnxruntime-gpu[cuda,cudnn]==1.26.0
+opencv-python-headless==5.1.0.95
+tqdm==4.70.1
+scipy==1.18.1
+torch==2.16.0
+diffusers==0.43.0
+pillow==13.0.0
+transformers==5.27.1
+accelerate==1.16.0
+safetensors==0.8.0
+# Optional, only for the native TensorRT / Torch engine paths (custom models):
+# tensorrt
