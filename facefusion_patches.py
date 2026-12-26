@@ -971,6 +971,9 @@ def apply_overlay(facefusion_dir: Path) -> List[str]:
     """Write the enhanced FaceFusion runtime modules over an extracted checkout."""
     facefusion_dir = Path(facefusion_dir)
     overlay_files = _load_overlay_payload()
+    # The readable workflow carries the cross-segment reference-frame change.
+    workflow = "facefusion/workflows/core.py"
+    overlay_files[workflow] = (Path(__file__).parent / "facefusion-runtime" / workflow).read_text(encoding="utf-8")
     written_files = 0
     unchanged_files = 0
 

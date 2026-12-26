@@ -1,0 +1,7 @@
+# Optional NVIDIA build, installed instead of requirements.txt.
+-r requirements.txt
+torch==2.7.1
+diffusers==0.35.2
+transformers==4.57.3
+accelerate==1.11.0
+safetensors==0.6.2

@@ -6,3 +6,11 @@ venv/
 models/
 .DS_Store
 Thumbs.db
+.venv-*/
+.ruff_cache/
+.facefusion-zh/
+.env
+jobs/
+work/
+outputs/
+gradio_cached_examples/

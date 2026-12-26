@@ -1,27 +1,7 @@
-
-"""FaceFusion Space - Gradio front-end for FaceFusion with an optional NSFW filter.
-
-The Space downloads a pinned FaceFusion release (3.10.1) at startup, applies
-`facefusion_patches.py` (adds `--nsfw-filter/--no-nsfw-filter` and makes model
-downloads retry instead of hanging) and runs `facefusion.py headless-run` as a
-subprocess for every job.
-
-Features in this version:
-- Dedicated GPU (NVIDIA L4 / CUDA) optimization with safe fallback to CPU or ZeroGPU.
-- Automatic `nvidia/*/lib` LD_LIBRARY_PATH injection for onnxruntime-gpu / cuDNN.
-- Real-time unbuffered subprocess log streaming (handles tqdm `\\r` progress lines).
-- Detailed progress reporting for tarball download, extraction, model downloads,
-  frame extraction/analysis/processing/merging — including `%`, remaining `%`, and ETA.
-- Live log panel in both Image and Video Gradio tabs.
-- Enhanced FaceFusion runtime overlay applied from `facefusion_patches.py`:
-  temporal consistency (0.35) and identity lock (0.5) for the face swapper,
-  face enhancer restoration to avoid the "plastic look" (texture 0.35, color
-  match 0.5, mask feather 20), parser occlusion masks, extension based engine
-  dispatch and optional diffusion identity/restoration models.
-"""
-
+"""FaceFusion 中文工作台。启动时不加载模型，首次提交任务时准备运行环境。"""
 from __future__ import annotations
 
+import argparse
 import collections
 import importlib.util
 import os
@@ -36,11 +16,21 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
 import urllib.request
 import uuid
 import zlib
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, Generator, Optional, Tuple
+
+from segments import (
+    MAX_SECONDS,
+    Paused,
+    VideoError,
+    check_duration,
+    probe,
+    process_video,
+)
 
 os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
@@ -107,20 +97,22 @@ FACEFUSION_VERSION = "3.10.1"
 FACEFUSION_COMMIT = "816ece1dace81bb70ba670e35f5cc997dfb490a0"
 FACEFUSION_TARBALL_URL = f"https://codeload.github.com/facefusion/facefusion/tar.gz/{FACEFUSION_COMMIT}"
 
-APP_DIR = Path(__file__).resolve().parent
-_TEMP_ROOT = Path(tempfile.gettempdir())
-# On Spaces with persistent storage (`/data` mounted, paid option) the FaceFusion
-# source and downloaded models survive restarts; otherwise /tmp is ephemeral.
-_PERSISTENT_ROOT = Path("/data")
-_DEFAULT_RUNTIME_ROOT = (
-    _PERSISTENT_ROOT / "facefusion-runtime"
-    if _PERSISTENT_ROOT.is_dir() and os.access(str(_PERSISTENT_ROOT), os.W_OK)
-    else _TEMP_ROOT / "facefusion-runtime"
-)
-RUNTIME_ROOT = Path(os.environ.get("FACEFUSION_RUNTIME_DIR", str(_DEFAULT_RUNTIME_ROOT)))
-FACEFUSION_DIR = Path(os.environ.get("FACEFUSION_DIR", str(RUNTIME_ROOT / "facefusion")))
-WORK_ROOT = Path(os.environ.get("FACEFUSION_WORK_DIR", str(_TEMP_ROOT / "facefusion-work")))
-OUTPUT_DIR = Path(os.environ.get("FACEFUSION_OUTPUT_DIR", str(_TEMP_ROOT / "facefusion-outputs")))
+DATA_ROOT = Path(os.environ.get(
+    "FACEFUSION_DATA_DIR",
+    Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "facefusion-zh"
+)).expanduser().resolve()
+
+
+def _directory(env, default):
+    return Path(os.environ.get(env, default)).expanduser().resolve()
+
+
+os.environ.setdefault("GRADIO_TEMP_DIR", str(DATA_ROOT / "uploads"))
+RUNTIME_ROOT = _directory("FACEFUSION_RUNTIME_DIR", DATA_ROOT / "runtime")
+FACEFUSION_DIR = _directory("FACEFUSION_DIR", RUNTIME_ROOT / "facefusion")
+WORK_ROOT = _directory("FACEFUSION_WORK_DIR", DATA_ROOT / "work")
+OUTPUT_DIR = _directory("FACEFUSION_OUTPUT_DIR", DATA_ROOT / "outputs")
+JOBS_DIR = _directory("FACEFUSION_JOBS_DIR", DATA_ROOT / "jobs")
 PYTHON = os.environ.get("FACEFUSION_PYTHON", sys.executable)
 
 ALLOW_NSFW_TOGGLE = os.environ.get("ALLOW_NSFW_TOGGLE", "true").strip().lower() not in ("0", "false", "no", "off")
@@ -148,7 +140,7 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "size_mb": 555.6,
         "extras": [],
         "boosts": ["256x256", "512x512", "768x768", "1024x1024"],
-        "note": "AlphaFace modeli (2026).",
+        "note": "AlphaFace 256 模型。",
     },
     "blendswap_256": {
         "vendor": "mapooon",
@@ -156,7 +148,7 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "size_mb": 1661.4,
         "extras": [],
         "boosts": ["256x256", "384x384", "512x512", "768x768", "1024x1024"],
-        "note": "Ən böyük fayl (~1.66 GB) — ilk endirmə uzun çəkə bilər.",
+        "note": "模型约 1.66 GB，首次下载可能耗时较长。",
     },
     "ghost_1_256": {
         "vendor": "ai-forever",
@@ -164,7 +156,7 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "size_mb": 537.0,
         "extras": ["crossface_ghost.onnx"],
         "boosts": ["256x256", "512x512", "768x768", "1024x1024"],
-        "note": "ai-forever GHOST modeli (1/3).",
+        "note": "ai-forever 的 GHOST 第一版。",
     },
     "ghost_2_256": {
         "vendor": "ai-forever",
@@ -172,7 +164,7 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "size_mb": 760.8,
         "extras": ["crossface_ghost.onnx"],
         "boosts": ["256x256", "512x512", "768x768", "1024x1024"],
-        "note": "ai-forever GHOST modeli (2/3).",
+        "note": "ai-forever 的 GHOST 第二版。",
     },
     "ghost_3_256": {
         "vendor": "ai-forever",
@@ -180,7 +172,7 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "size_mb": 877.6,
         "extras": ["crossface_ghost.onnx"],
         "boosts": ["256x256", "512x512", "768x768", "1024x1024"],
-        "note": "ai-forever GHOST modeli (3/3).",
+        "note": "ai-forever 的 GHOST 第三版。",
     },
     "hififace_unofficial_256": {
         "vendor": "GuijiAI",
@@ -188,7 +180,7 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "size_mb": 225.9,
         "extras": ["crossface_hififace.onnx"],
         "boosts": ["256x256", "512x512", "768x768", "1024x1024"],
-        "note": "HiFiFace (rəsmi olmayan port).",
+        "note": "HiFiFace 非官方移植版。",
     },
     "hyperswap_1a_256": {
         "vendor": "FaceFusion",
@@ -196,7 +188,7 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "size_mb": 402.7,
         "extras": [],
         "boosts": ["256x256", "512x512", "768x768", "1024x1024"],
-        "note": "FaceFusion hyperswap modeli (1a/3).",
+        "note": "FaceFusion 的 HyperSwap 1a。",
     },
     "hyperswap_1b_256": {
         "vendor": "FaceFusion",
@@ -204,7 +196,7 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "size_mb": 402.7,
         "extras": [],
         "boosts": ["256x256", "512x512", "768x768", "1024x1024"],
-        "note": "FaceFusion hyperswap modeli (1b/3).",
+        "note": "FaceFusion 的 HyperSwap 1b。",
     },
     "hyperswap_1c_256": {
         "vendor": "FaceFusion",
@@ -212,7 +204,7 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "size_mb": 402.7,
         "extras": [],
         "boosts": ["256x256", "512x512", "768x768", "1024x1024"],
-        "note": "FaceFusion hyperswap modeli (1c/3).",
+        "note": "FaceFusion 的 HyperSwap 1c。",
     },
     "inswapper_128": {
         "vendor": "InsightFace",
@@ -220,7 +212,7 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "size_mb": 555.3,
         "extras": [],
         "boosts": ["128x128", "256x256", "384x384", "512x512", "768x768", "1024x1024"],
-        "note": "InsightFace inSwapper — sürətli, standart seçim.",
+        "note": "InsightFace 的轻量模型，适合作为起点。",
     },
     "inswapper_128_fp16": {
         "vendor": "InsightFace",
@@ -228,7 +220,7 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "size_mb": 277.7,
         "extras": [],
         "boosts": ["128x128", "256x256", "384x384", "512x512", "768x768", "1024x1024"],
-        "note": "inswapper_128-in fp16 versiyası — L4 GPU-da həm sürətli, həm az VRAM istifadə edir.",
+        "note": "半精度版本，在兼容的显卡上可减少显存占用。",
     },
     "simswap_256": {
         "vendor": "neuralchen",
@@ -236,7 +228,7 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "size_mb": 242.5,
         "extras": ["crossface_simswap.onnx"],
         "boosts": ["256x256", "512x512", "768x768", "1024x1024"],
-        "note": "SimSwap 256 modeli.",
+        "note": "SimSwap 256 模型。",
     },
     "simswap_unofficial_512": {
         "vendor": "neuralchen",
@@ -244,7 +236,7 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "size_mb": 261.3,
         "extras": ["crossface_simswap.onnx"],
         "boosts": ["512x512", "768x768", "1024x1024"],
-        "note": "SimSwap 512 (rəsmi olmayan) modeli.",
+        "note": "SimSwap 512 非官方版本。",
     },
     "uniface_256": {
         "vendor": "xc-csc101",
@@ -252,7 +244,7 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "size_mb": 407.0,
         "extras": [],
         "boosts": ["256x256", "512x512", "768x768", "1024x1024"],
-        "note": "UniFace modeli.",
+        "note": "UniFace 模型。",
     },
 }
 MODEL_ORDER = list(MODEL_META.keys())
@@ -309,7 +301,7 @@ if DIFFUSION_AVAILABLE:
         "size_mb": 0.0,
         "extras": [],
         "boosts": ["1024x1024"],
-        "note": "Diffuziya identity modeli (InstantID/IP-Adapter; runtime HF Hub-dan endirilir, torch + diffusers tələb edir).",
+        "note": "扩散模型使用 InstantID 或 IP-Adapter，首次运行时从 Hugging Face 下载权重。",
         "diffusion": True,
     }
 
@@ -327,7 +319,7 @@ MODEL_DEFAULT_BOOST: Dict[str, str] = {
 def _format_model_size(model: str) -> str:
     meta = MODEL_META[model]
     if meta.get("diffusion"):
-        return "runtime HF (~6.6 GB SDXL + adapter)"
+        return "按需下载，约 6.6 GB 另加适配器"
     return f"~{_format_size(meta['size_mb'])}"
 
 PREFETCH_MODELS = [
@@ -338,50 +330,29 @@ PREFETCH_MODELS = [
 
 DEFAULT_SELECTOR_MODE = "one"
 SELECTOR_MODES = ["one", "reference", "many"]
-SELECTOR_MODE_INFO = (
-    "one (standart): kadrda bir üzü (large-small sırası ilə ən böyük/uyğun) dəyişir — "
-    "tək üzlü şəkil və videolar üçün ən stabil seçimdir. "
-    "reference: hədəf istinad kadrındakı (standart 0-cı kadr) üzlə oxşar üzləri dəyişir — "
-    "çoxüzlu videoda eyni şəxsi kadrlar boyu saxlamaq üçün (reference face distance). "
-    "many: kadrdakı bütün üzləri dəyişir."
-)
-
 MASK_TYPES: Dict[str, list] = {
     "box": ["box"],
     "box + occlusion": ["box", "occlusion"],
     "box + region": ["box", "region"],
     "box + occlusion + region": ["box", "occlusion", "region"],
 }
-MASK_INFO = (
-    "box: ən sürətli; occlusion: saç/əl kimi maneələri nəzərə alır; "
-    "region: face parser ilə üz regionlarını (dəri, qaş, göz, burun, ağız, dodaq və s.) əvəz edir."
-)
-
 MOUTH_MODES: Dict[str, Dict[str, Any]] = {
     "full": {
-        "label": "Tam üz — ağız və dodaqlar da dəyişdirilir (standart)",
-        "short": "tam",
+        "label": "整张脸",
         "regions": None,
     },
     "keep": {
-        "label": "Ağız və dodaqları dəyişmə — hədəf şəxsin ağız/dodaqları qalsın",
-        "short": "ağız/dodaq hədəfdə",
+        "label": "保留目标嘴部",
         "regions": ["skin", "left-eyebrow", "right-eyebrow", "left-eye", "right-eye", "glasses", "nose"],
     },
     "only": {
-        "label": "Yalnız ağız və dodaqları dəyişdir",
-        "short": "yalnız ağız/dodaq",
+        "label": "仅替换嘴部",
         "regions": ["mouth", "upper-lip", "lower-lip"],
     },
 }
 MOUTH_MODE_CHOICES = [(mode["label"], key) for key, mode in MOUTH_MODES.items()]
 DEFAULT_MOUTH_MODE = "full"
-MOUTH_INFO = (
-    "Ağız və dodaqların dəyişdirilib-dəyişdirilməyəcəyini seçin. "
-    "«Ağız/dodaq» seçimləri face parser region maskından istifadə edir."
-)
-
-VIDEO_FPS_CHOICES = ["Orijinal", "30", "24", "15", "10", "5"]
+VIDEO_FPS_CHOICES = [("跟随原片", "auto"), *[(str(n), str(n)) for n in (60, 30, 25, 24, 15, 10, 5)]]
 
 # --------------------------------------------------------------------------
 # FaceFusion pipeline defaults
@@ -544,13 +515,13 @@ def detect_execution_providers() -> list:
         import onnxruntime  # noqa: PLC0415
 
         try:
-            if hasattr(onnxruntime, "preload_dlls"):
+            if "CUDAExecutionProvider" in onnxruntime.get_available_providers() and hasattr(onnxruntime, "preload_dlls"):
                 onnxruntime.preload_dlls(cuda=True, cudnn=True)
         except Exception:  # noqa: BLE001
             pass
         available = set(onnxruntime.get_available_providers())
     except Exception as exc:  # noqa: BLE001
-        _safe_print(f"[gpu] onnxruntime yoxlanıla bilmədi: {exc}")
+        _safe_print(f"[gpu] 无法检测 ONNX Runtime: {exc}")
         available = set()
 
     has_nvidia_device = (
@@ -560,7 +531,7 @@ def detect_execution_providers() -> list:
     )
     use_trt = os.environ.get("FACEFUSION_USE_TRT", "0").strip().lower() in ("1", "true", "yes")
 
-    _safe_print(f"[gpu] Mövcud ORT provayderləri: {sorted(available)} | NVIDIA cihazı: {has_nvidia_device}")
+    _safe_print(f"[gpu] 运行后端: {sorted(available)} | NVIDIA 设备: {has_nvidia_device}")
     if "CUDAExecutionProvider" in available and has_nvidia_device:
         providers = ["cuda", "cpu"]
         if use_trt and "TensorrtExecutionProvider" in available:
@@ -576,9 +547,9 @@ GPU_NAME = _probe_gpu_name() if IS_GPU else None
 # Optimal defaults tuned for NVIDIA L4 (24 GB VRAM)
 _DEFAULT_THREADS = min(8, max(4, os.cpu_count() or 4)) if IS_GPU else min(8, os.cpu_count() or 2)
 EXECUTION_THREAD_COUNT = max(1, min(32, int(os.environ.get("EXECUTION_THREAD_COUNT", str(_DEFAULT_THREADS)))))
-JOB_TIMEOUT_SECONDS = int(os.environ.get("JOB_TIMEOUT_SECONDS", "3600" if IS_GPU else "1800"))
+JOB_TIMEOUT_SECONDS = int(os.environ.get("JOB_TIMEOUT_SECONDS", "21600"))
 PREFETCH_TIMEOUT_SECONDS = int(os.environ.get("PREFETCH_TIMEOUT_SECONDS", "1200"))
-MAX_VIDEO_SECONDS = float(os.environ.get("MAX_VIDEO_SECONDS", "300" if IS_GPU else "8"))
+MAX_VIDEO_SECONDS = min(MAX_SECONDS, float(os.environ.get("MAX_VIDEO_SECONDS", MAX_SECONDS)))
 
 # Serialises every FaceFusion subprocess (model prefetch + user jobs) to avoid L4 VRAM OOM.
 RUN_LOCK = threading.Lock()
@@ -599,16 +570,11 @@ TQDM_PROGRESS_RE = re.compile(
 GENERIC_PCT_RE = re.compile(r"(?P<pct>\d{1,3})%")
 
 _STAGE_LABELS = [
-    ("download", "Model yüklənir"),
-    ("extract", "Extract edilir"),
-    ("analys", "Analiz edilir"),
-    ("process", "Emal edilir"),
-    ("merg", "Birləşdirilir"),
-    ("creat", "Video yaradılır"),
-    ("restor", "Bərpa edilir"),
-    ("enhanc", "Təkmilləşdirilir"),
-    ("validat", "Yoxlanılır"),
+    ("download", "下载模型"), ("extract", "提取视频帧"), ("analys", "分析素材"),
+    ("process", "处理画面"), ("merg", "合成片段"), ("creat", "生成视频"),
+    ("restor", "还原细节"), ("enhanc", "增强画面"), ("validat", "校验文件"),
 ]
+
 
 _PREFETCH_LOG_LOCK = threading.Lock()
 _PREFETCH_LOG_LINES: Deque[str] = collections.deque(maxlen=80)
@@ -619,10 +585,10 @@ def _format_duration(seconds: float) -> str:
     m, s = divmod(seconds, 60)
     h, m = divmod(m, 60)
     if h:
-        return f"{h}s {m}d {s}san"
+        return f"{h} 小时 {m} 分 {s} 秒"
     if m:
-        return f"{m}d {s}san"
-    return f"{s}san"
+        return f"{m} 分 {s} 秒"
+    return f"{s} 秒"
 
 
 def _format_size(size_mb: float) -> str:
@@ -631,7 +597,7 @@ def _format_size(size_mb: float) -> str:
     return f"{size_mb:.0f} MB"
 
 
-def _detect_stage(text: str, current_stage: str = "İşləyir") -> str:
+def _detect_stage(text: str, current_stage: str = "运行中") -> str:
     lowered = text.lower()
     for key, label in _STAGE_LABELS:
         if key in lowered:
@@ -649,13 +615,8 @@ def _record_prefetch_log(line: str, print_console: bool = True) -> None:
             _PREFETCH_LOG_LINES.append(line)
 
 
-def _get_prefetch_log_text() -> str:
-    with _PREFETCH_LOG_LOCK:
-        return "\n".join(_PREFETCH_LOG_LINES)
-
-
 def _is_progress_update(line: str) -> bool:
-    return bool(TQDM_PROGRESS_RE.search(line) or "qalan:" in line)
+    return bool(TQDM_PROGRESS_RE.search(line) or "剩余:" in line)
 
 
 def _parse_progress_line(line: str, current_stage: str) -> Tuple[Optional[int], str, str]:
@@ -669,7 +630,7 @@ def _parse_progress_line(line: str, current_stage: str) -> Tuple[Optional[int], 
         detail = match.group("detail").strip()
         stage = _detect_stage(prefix, stage) if prefix else stage
         prefix_text = f"{prefix} — " if prefix else ""
-        formatted = f"[{stage}] {prefix_text}{pct}% (qalan: {rem}%) | {detail}"
+        formatted = f"[{stage}] {prefix_text}{pct}% (剩余: {rem}%) | {detail}"
         return pct, stage, formatted
     return None, stage, line
 
@@ -722,13 +683,13 @@ class _LogBuffer:
 
 _SETUP_LOCK = threading.Lock()
 _SETUP_READY = False
-_SETUP_MESSAGE = "FaceFusion hələ hazırlanmayıb."
+_SETUP_MESSAGE = "首次使用时会准备 FaceFusion。"
 _PREFETCH_DONE = threading.Event()
-_PREFETCH_MESSAGE = "Modellər hələ yüklənməyib."
+_PREFETCH_MESSAGE = "尚未下载模型。"
 _PREFETCH_STARTED = False
 
 
-def _download_file(url: str, destination: Path, timeout: int = 180, label: str = "Fayl") -> None:
+def _download_file(url: str, destination: Path, timeout: int = 180, label: str = "文件") -> None:
     """Download a file with live MB, %, remaining %, speed, and ETA logs."""
     request = urllib.request.Request(url, headers={"User-Agent": "facefusion-space/1.0"})
     started = time.time()
@@ -758,7 +719,7 @@ def _download_file(url: str, destination: Path, timeout: int = 180, label: str =
                 eta = remaining_bytes / (downloaded / elapsed) if downloaded > 0 else 0
                 if pct - last_log_pct >= 5 or now - last_log_time >= 2.0 or downloaded == total:
                     _safe_print(
-                        f"[setup] {label} endirilir: {pct}% (qalan: {rem_pct}%) | "
+                        f"[setup] {label} 正在下载: {pct}% (剩余: {rem_pct}%) | "
                         f"{downloaded / (1024 * 1024):.1f}/{total / (1024 * 1024):.1f} MB | "
                         f"{speed_mb:.2f} MB/s | ETA: {_format_duration(eta)}"
                     )
@@ -766,23 +727,23 @@ def _download_file(url: str, destination: Path, timeout: int = 180, label: str =
                     last_log_time = now
             elif now - last_log_time >= 2.0:
                 _safe_print(
-                    f"[setup] {label} endirilir: {downloaded / (1024 * 1024):.1f} MB | {speed_mb:.2f} MB/s"
+                    f"[setup] {label} 正在下载: {downloaded / (1024 * 1024):.1f} MB | {speed_mb:.2f} MB/s"
                 )
                 last_log_time = now
 
     _safe_print(
-        f"[setup] {label} endirildi: 100% ({downloaded / (1024 * 1024):.2f} MB, {_format_duration(time.time() - started)})"
+        f"[setup] {label} 下载完成: 100% ({downloaded / (1024 * 1024):.2f} MB, {_format_duration(time.time() - started)})"
     )
 
 
-def _extract_archive(archive: Path, extract_dir: Path, label: str = "Arxiv") -> None:
+def _extract_archive(archive: Path, extract_dir: Path, label: str = "压缩包") -> None:
     """Extract a tar.gz archive member-by-member with progress % and remaining %."""
     started = time.time()
     last_log_pct = -10
     with tarfile.open(archive, "r:gz") as tar:
         members = tar.getmembers()
         total = max(1, len(members))
-        _safe_print(f"[setup] {label} extract edilir: toplam {len(members)} element")
+        _safe_print(f"[setup] {label} 正在解压，共 {len(members)} 项")
         for idx, member in enumerate(members, start=1):
             try:
                 tar.extract(member, extract_dir, filter="data")
@@ -791,9 +752,9 @@ def _extract_archive(archive: Path, extract_dir: Path, label: str = "Arxiv") -> 
             pct = int((idx * 100) / total)
             if pct - last_log_pct >= 10 or idx == total:
                 rem = 100 - pct
-                _safe_print(f"[setup] {label} extract: {pct}% (qalan: {rem}%) | {idx}/{len(members)} element")
+                _safe_print(f"[setup] {label} 解压进度： {pct}% (剩余: {rem}%) | {idx}/{len(members)} 项")
                 last_log_pct = pct
-    _safe_print(f"[setup] {label} extract tamamlandı ({_format_duration(time.time() - started)})")
+    _safe_print(f"[setup] {label} 解压完成 ({_format_duration(time.time() - started)})")
 
 
 _VISION_PATCH_MARKER = "# --- FFmpeg 4.4.2 / OpenCV fallback patch (app.py) ---"
@@ -971,7 +932,7 @@ def ensure_facefusion() -> Path:
                 (FACEFUSION_DIR / "facefusion.py").is_file()
                 and (FACEFUSION_DIR / "facefusion" / "program.py").is_file()
             ):
-                _safe_print(f"[setup] FaceFusion {FACEFUSION_VERSION} ({FACEFUSION_COMMIT[:7]}) hazırlanır...")
+                _safe_print(f"[setup] FaceFusion {FACEFUSION_VERSION} ({FACEFUSION_COMMIT[:7]}) 正在准备...")
                 temp_dir = Path(tempfile.mkdtemp(prefix="src-", dir=str(RUNTIME_ROOT)))
                 try:
                     archive = temp_dir / "facefusion.tar.gz"
@@ -981,7 +942,7 @@ def ensure_facefusion() -> Path:
                     _extract_archive(archive, extract_dir, label=f"FaceFusion {FACEFUSION_VERSION}")
                     roots = [path for path in extract_dir.iterdir() if path.is_dir()]
                     if not roots:
-                        raise RuntimeError("FaceFusion arxivi boşdur.")
+                        raise RuntimeError("FaceFusion 压缩包为空。")
                     if FACEFUSION_DIR.exists():
                         shutil.rmtree(FACEFUSION_DIR, ignore_errors=True)
                     FACEFUSION_DIR.parent.mkdir(parents=True, exist_ok=True)
@@ -995,12 +956,12 @@ def ensure_facefusion() -> Path:
 
             (FACEFUSION_DIR / ".assets" / "models").mkdir(parents=True, exist_ok=True)
             _SETUP_READY = True
-            _SETUP_MESSAGE = f"FaceFusion {FACEFUSION_VERSION} hazırdır."
+            _SETUP_MESSAGE = f"FaceFusion {FACEFUSION_VERSION} 已就绪。"
             _safe_print(f"[setup] {_SETUP_MESSAGE}")
             return FACEFUSION_DIR
         except Exception as exc:  # noqa: BLE001
             _SETUP_READY = False
-            _SETUP_MESSAGE = f"FaceFusion hazırlana bilmədi: {type(exc).__name__}: {exc}"
+            _SETUP_MESSAGE = f"FaceFusion 准备失败: {type(exc).__name__}: {exc}"
             _safe_print(f"[setup] {_SETUP_MESSAGE}")
             raise RuntimeError(_SETUP_MESSAGE) from exc
 
@@ -1027,6 +988,7 @@ def run_facefusion(
     timeout: int,
     on_event: Optional[Callable[[Optional[int], str, str, bool], None]] = None,
     log_prefix: str = "[facefusion]",
+    reference_path: Optional[Path] = None,
 ) -> Tuple[int, str]:
     """Run a FaceFusion command with unbuffered live streaming (supports `\\r` tqdm lines).
 
@@ -1034,6 +996,9 @@ def run_facefusion(
     new output line in real time.
     """
     env = os.environ.copy()
+    env.pop("FF_ZH_REFERENCE_VIDEO", None)
+    if reference_path:
+        env["FF_ZH_REFERENCE_VIDEO"] = str(reference_path)
     env.setdefault("HF_HOME", str(RUNTIME_ROOT / "huggingface"))
     env.setdefault("OMP_NUM_THREADS", "1")
     env["PYTHONUNBUFFERED"] = "1"
@@ -1060,7 +1025,7 @@ def run_facefusion(
     started = time.time()
     timed_out = False
     raw_history: Deque[str] = collections.deque(maxlen=300)
-    current_stage = "Başladılır"
+    current_stage = "正在启动"
     last_console_pct = -5
     last_console_stage = ""
     last_console_time = 0.0
@@ -1105,7 +1070,7 @@ def run_facefusion(
         while process.poll() is None:
             if time.time() - started > timeout:
                 timed_out = True
-                _safe_print(f"{log_prefix} [timeout] {timeout}s limiti keçdi, proses dayandırılır...")
+                _safe_print(f"{log_prefix} [timeout] {timeout}s 已超时，进程正在停止...")
                 _kill_process(process)
                 return
             time.sleep(0.5)
@@ -1199,68 +1164,19 @@ def is_model_cached(model: str) -> bool:
     return True
 
 
-def model_choice_label(model: str) -> str:
-    meta = MODEL_META[model]
-    return f"{model} — {_format_model_size(model)} · {meta['vendor']} · {meta['license']}"
-
-
-def model_choices() -> list:
-    return [(model_choice_label(model), model) for model in MODEL_ORDER]
-
-
 def model_info_markdown(model: str) -> str:
-    meta = MODEL_META.get(model)
-    if not meta:
-        return ""
-    if meta.get("diffusion"):
-        status = "⬇️ Runtime zamanı HF Hub-dan endirilir — ilk diffusion işində avtomatik yüklənəcək."
-    elif is_model_cached(model):
-        status = "✅ Hazırdır — bu Space-də artıq endirilib."
-    else:
-        status = f"⬇️ Hələ endirilməyib — ilk istifadədə avtomatik endiriləcək ({_format_model_size(model)})."
-    size_text = (
-        "runtime HF endirməsi (~6.6 GB SDXL + adapter)"
-        if meta.get("diffusion")
-        else f"~{_format_size(meta['size_mb'])}"
-    )
-    return (
-        f"**Seçilmiş model:** `{model}` — {meta['note']}\n\n"
-        f"- **Vendor:** {meta['vendor']} · **Lisenziya:** {meta['license']} · **Ölçü:** {size_text}\n"
-        f"- **Vəziyyət:** {status}\n"
-        f"- **Pixel boost variantları:** {', '.join(MODEL_BOOSTS[model])}"
-    )
+    info = MODEL_META[model]
+    cached = "本地已有" if is_model_cached(model) else "首次使用时下载"
+    return f"{info['note']}　{_format_model_size(model)} · {cached}"
 
 
 def build_model_table() -> str:
-    onnx_model_count = len([model for model in MODEL_ORDER if not MODEL_META[model].get("diffusion")])
-    model_count_note = (
-        f" və əlavə `{DIFFUSION_SWAPPER_MODEL}` diffuziya modeli"
-        if DIFFUSION_AVAILABLE
-        else ""
-    )
-    lines = [
-        f"FaceFusion 3.10.1-in bütün **{onnx_model_count}** ONNX face-swapper modeli{model_count_note}. "
-        "Siyahıdan istənilən modeli seçə bilərsiniz; ilk istifadədə həmin model avtomatik endirilir.\n",
-        "| Model | Ölçü | Vendor | Lisenziya | Qeyd |",
-        "| --- | --- | --- | --- | --- |",
-    ]
-    for model in MODEL_ORDER:
-        meta = MODEL_META[model]
-        default_mark = " *(standart)*" if model == DEFAULT_MODEL else ""
-        lines.append(
-            f"| `{model}`{default_mark} | {_format_model_size(model)} | {meta['vendor']} | "
-            f"{meta['license']} | {meta['note']} |"
-        )
-    prefetch_list = ", ".join(f"`{model}`" for model in PREFETCH_MODELS)
-    lines.append(
-        "\nOrtaq modellər (detektor, landmarker, tanıyıcı, face parser, NSFW analizatoru və s.) bir dəfə endirilir və "
-        f"bütün face-swapper modelləri üçün istifadə olunur. Space işə salınanda yalnız {prefetch_list} və ortaq modellər "
-        "fonda endirilir; qalan modellər seçilib istifadə olunan an endirilir. Persistent storage yoxdursa, Space diski "
-        "müvəqqətidir — restartdan sonra endirmə yenidən başlayır.\n\n"
-        "⚠️ `Non-Commercial` və `Unknown` lisenziyalı modellər kommersiya məqsədilə istifadə üçün uyğun olmaya bilər; "
-        "hər modelin lisenziyasını yoxlayın."
-    )
-    return "\n".join(lines)
+    titles = {"Unknown": "未注明", "Non-Commercial": "仅限非商业用途"}
+    rows = ["| 模型 | 作者 | 预计下载量 | 许可 | 说明 |", "|---|---|---|---|---|"]
+    for model, meta in MODEL_META.items():
+        license_name = titles.get(meta["license"], meta["license"])
+        rows.append(f"| {model} | {meta['vendor']} | {_format_model_size(model)} | {license_name} | {meta['note']} |")
+    return "\n".join(rows)
 
 
 def prefetch_models() -> None:
@@ -1277,7 +1193,7 @@ def prefetch_models() -> None:
 
         for model in PREFETCH_MODELS:
             if is_model_cached(model):
-                _record_prefetch_log(f"[prefetch] {model} artıq mövcuddur")
+                _record_prefetch_log(f"[prefetch] {model} 已缓存")
                 continue
 
             jobs_dir = workdir / f"jobs-{model}"
@@ -1334,7 +1250,7 @@ def prefetch_models() -> None:
                 shutil.rmtree(temp_dir, ignore_errors=True)
                 shutil.rmtree(jobs_dir, ignore_errors=True)
                 output_path.unlink(missing_ok=True)
-                _record_prefetch_log(f"[prefetch] {model} endirilir... (cəhd {attempt}/2)")
+                _record_prefetch_log(f"[prefetch] {model} 正在下载... (第 {attempt} 次尝试，共 2 次)")
                 with RUN_LOCK:
                     rc, raw_log = run_facefusion(
                         cmd,
@@ -1345,18 +1261,18 @@ def prefetch_models() -> None:
                 last_log = clean_log(raw_log, 10, 800)
                 if is_model_cached(model):
                     break
-                _record_prefetch_log(f"[prefetch] {model} cəhdi alınmadı (kod {rc}): {last_log}")
+                _record_prefetch_log(f"[prefetch] {model} 尝试失败（退出码 {rc}): {last_log}")
                 if attempt == 1:
                     time.sleep(3)
 
             if not is_model_cached(model):
-                raise RuntimeError(f"{model} endirilə bilmədi (kod {rc}): {last_log}")
-            _record_prefetch_log(f"[prefetch] {model} hazırdır")
+                raise RuntimeError(f"{model} 下载失败（退出码 {rc}): {last_log}")
+            _record_prefetch_log(f"[prefetch] {model} 已就绪")
 
-        _PREFETCH_MESSAGE = "Modellər hazırdır."
+        _PREFETCH_MESSAGE = "模型已就绪。"
         _record_prefetch_log(f"[prefetch] {_PREFETCH_MESSAGE}")
     except Exception as exc:  # noqa: BLE001
-        _PREFETCH_MESSAGE = f"Model ön-yükləməsi alınmadı: {exc}"
+        _PREFETCH_MESSAGE = f"预加载失败: {exc}"
         _record_prefetch_log(f"[prefetch] {_PREFETCH_MESSAGE}")
     finally:
         _PREFETCH_DONE.set()
@@ -1377,231 +1293,6 @@ def start_prefetch() -> None:
 
 class FriendlyError(Exception):
     """An error whose message can be shown directly to the user."""
-
-
-def _parse_fps_ratio(raw: str) -> Optional[float]:
-    raw = (raw or "").strip()
-    if not raw or raw in ("0/0", "N/A"):
-        return None
-    try:
-        if "/" in raw:
-            num_s, den_s = raw.split("/", 1)
-            num, den = float(num_s), float(den_s)
-            if den <= 0 or num <= 0:
-                return None
-            return num / den
-        val = float(raw)
-        return val if val > 0 else None
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _probe_video_fps_ffprobe(path: Path) -> Optional[float]:
-    if shutil.which("ffprobe") is None:
-        return None
-    for entry in ("stream=avg_frame_rate", "stream=r_frame_rate"):
-        try:
-            result = subprocess.run(
-                [
-                    "ffprobe", "-v", "error",
-                    "-select_streams", "v:0",
-                    "-show_entries", entry,
-                    "-of", "default=noprint_wrappers=1:nokey=1",
-                    str(path),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                fps = _parse_fps_ratio(result.stdout.strip().splitlines()[0])
-                if fps and 1.0 <= fps <= 240.0:
-                    return fps
-        except Exception:  # noqa: BLE001
-            pass
-    return None
-
-
-def _probe_video_fps_cv2(path: Path) -> Optional[float]:
-    try:
-        import cv2  # noqa: PLC0415
-
-        cap = cv2.VideoCapture(str(path))
-        try:
-            if not cap.isOpened():
-                return None
-            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-            return fps if (fps > 0.0 and fps == fps) else None
-        finally:
-            cap.release()
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _probe_video_info(path: Path) -> Dict[str, Any]:
-    info: Dict[str, Any] = {"codec": None, "pix_fmt": None, "width": 0, "height": 0}
-    if shutil.which("ffprobe") is None:
-        return info
-    try:
-        result = subprocess.run(
-            [
-                "ffprobe", "-v", "error",
-                "-select_streams", "v:0",
-                "-show_entries", "stream=codec_name,pix_fmt,width,height",
-                "-of", "default=noprint_wrappers=1",
-                str(path),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            for raw in result.stdout.splitlines():
-                if "=" in raw:
-                    k, v = raw.split("=", 1)
-                    k, v = k.strip(), v.strip()
-                    if k == "codec_name":
-                        info["codec"] = v
-                    elif k == "pix_fmt":
-                        info["pix_fmt"] = v
-                    elif k in ("width", "height"):
-                        try:
-                            info[k] = int(v)
-                        except ValueError:
-                            info[k] = 0
-    except Exception:  # noqa: BLE001
-        pass
-    return info
-
-
-def _probe_ffmpeg_version() -> str:
-    try:
-        res = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, timeout=10)
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip().splitlines()[0][:80]
-    except Exception:  # noqa: BLE001
-        pass
-    return "naməlum"
-
-
-def _normalize_video_if_needed(target_path: Path, output_mp4: Path, log_fn: Callable[[str], None]) -> Path:
-    """Inspect video metadata and fix bad/0 FPS, 0x0 dims, or incompatible codec/pix_fmt."""
-    cv_fps = _probe_video_fps_cv2(target_path)
-    ff_fps = _probe_video_fps_ffprobe(target_path)
-    info = _probe_video_info(target_path)
-    codec, pix_fmt = info["codec"], info["pix_fmt"]
-    width, height = info["width"], info["height"]
-    ff_ver = _probe_ffmpeg_version()
-
-    log_fn(
-        f"[job] Video info: {width}x{height} | cv2_fps={cv_fps} | ff_fps={ff_fps} | "
-        f"codec={codec} | pix_fmt={pix_fmt} | {ff_ver}"
-    )
-
-    dims_ok = width > 0 and height > 0
-    fps_ok = (cv_fps is not None and cv_fps > 0) and (ff_fps is not None and ff_fps > 0)
-    codec_ok = (codec == "h264") and (pix_fmt == "yuv420p")
-    if dims_ok and fps_ok and codec_ok:
-        return target_path
-
-    safe_fps = ff_fps if (ff_fps and 1.0 <= ff_fps <= 120.0) else (cv_fps if (cv_fps and 1.0 <= cv_fps <= 120.0) else 30.0)
-    log_fn(
-        f"[job] Video normallaşdırılır → {safe_fps:.2f} FPS H.264/yuv420p MP4..."
-    )
-    cmd = [
-        "ffmpeg", "-y",
-        "-i", str(target_path),
-        "-vf", f"fps={safe_fps:.3f}",
-        "-c:v", "libx264",
-        "-preset", "ultrafast",
-        "-crf", "18",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-movflags", "+faststart",
-        str(output_mp4),
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    if res.returncode == 0 and output_mp4.is_file() and output_mp4.stat().st_size > 0:
-        log_fn("[job] Video FPS uğurla normallaşdırıldı.")
-        return output_mp4
-    err_tail = (res.stderr or "").strip()[-300:]
-    log_fn(f"[job] Xəbərdarlıq: FFmpeg normallaşdırması alınmadı (kod {res.returncode}): {err_tail}")
-    return target_path
-
-
-def _probe_video_duration(path: Path) -> Optional[float]:
-    if shutil.which("ffprobe") is None:
-        return None
-    try:
-        result = subprocess.run(
-            [
-                "ffprobe", "-v", "error",
-                "-show_entries", "format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1",
-                str(path),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        value = result.stdout.strip().splitlines()[0].strip()
-        return float(value)
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _cleanup_old_outputs(max_age_seconds: int = 2 * 60 * 60) -> None:
-    try:
-        now = time.time()
-        for path in OUTPUT_DIR.glob("*"):
-            if path.is_file() and now - path.stat().st_mtime > max_age_seconds:
-                path.unlink(missing_ok=True)
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def _explain_failure(returncode: int, log: str, nsfw_enabled: bool) -> str:
-    lowered = log.lower()
-    lines = []
-
-    if returncode == 124:
-        lines.append(
-            f"⏱️ Emal {JOB_TIMEOUT_SECONDS} saniyədən çox çəkdi və dayandırıldı. "
-            "Daha qısa video, aşağı FPS və ya kiçik şəkil yoxlayın (JOB_TIMEOUT_SECONDS)."
-        )
-    else:
-        lines.append(f"FaceFusion uğursuz oldu (çıxış kodu {returncode}).")
-
-    if "no source face detected" in lowered:
-        lines.append("🙂 Mənbə şəkildə üz aşkar edilmədi. Aydın, önə baxan üz şəkli yükləyin.")
-    if "loading model" in lowered and "failed" in lowered:
-        lines.append("📦 Model faylı yüklənə bilmədi. Space-i yenidən başladın və ya logları yoxlayın.")
-    if "downloading" in lowered or "curl" in lowered or "resolve" in lowered:
-        lines.append("🌐 Model endirməsi ilə bağlı problem ola bilər (şəbəkə girişi / müvəqqəti xəta).")
-    if "out of memory" in lowered or "cuda out of memory" in lowered:
-        lines.append("💾 GPU yaddaşı (VRAM) doldu. `EXECUTION_THREAD_COUNT`-u azaldın və ya daha yüngül model seçin.")
-    if "diffusion" in lowered and ("unavailable" in lowered or "not installed" in lowered):
-        lines.append(
-            "🧠 Diffuziya modeli runtime zamanı HF Hub-dan endirilir (defolt: `stabilityai/stable-diffusion-xl-base-1.0`). "
-            "`FACEFUSION_DIFFUSION_MODEL_PATH`, `FACEFUSION_DIFFUSION_CONTROLNET_PATH` və "
-            "`FACEFUSION_DIFFUSION_IP_ADAPTER_PATH` repo ID və ya mövcud lokal yol ola bilər; "
-            "`FACEFUSION_DIFFUSION_KIND` `instantid` və ya `ip_adapter` olmalıdır. Şəbəkə girişini və boş disk sahəsini yoxlayın."
-        )
-    if "huggingface" in lowered or "connection" in lowered or "max retries" in lowered or "timed out" in lowered:
-        lines.append(
-            "🌐 HF Hub-dan endirmə alınmadı. Space-in network access ayarı aktiv olsun, diskdə ~15 GB boş yer olsun; "
-            "gated repo üçün `HF_TOKEN` lazımdır. İlk diffusion işi çəkiləri endirdiyi üçün bir neçə dəqiqə çəkə bilər."
-        )
-    if nsfw_enabled:
-        lines.append(
-            "🛡️ NSFW filtri aktiv idi. Hədəf kontent pornografiya kimi qiymətləndirilibsə, emal bloklanır. "
-            "Kontent sizə aiddirsə və qanunidirsə, filtri söndürüb yenidən yoxlaya bilərsiniz."
-        )
-    lines.append(
-        "Digər ehtimallar: hədəfdə üz tapılmadı, dəstəklənməyən fayl formatı və ya yaddaş limiti. "
-        "Canlı log bölməsinə baxın."
-    )
-    return "\n\n".join(lines)
 
 
 def _normalize_pipeline_options(options: Dict[str, Any]) -> Dict[str, Any]:
@@ -1773,258 +1464,11 @@ def _build_job_command(
             "--output-video-encoder", "libx264",
             "--output-video-preset", "veryfast",
             "--output-video-quality", str(int(options["video_quality"])),
-            "--output-audio-encoder", "aac",
+            "--output-audio-volume", "0",
         ]
-        if options.get("video_fps"):
-            cmd += ["--output-video-fps", str(int(options["video_fps"]))]
+        # The segmenter already set the exact rational frame rate.
     return cmd
 
-
-def _stage_progress_fraction(stage: str, pct: Optional[int]) -> float:
-    """Map subprocess stage + percent into a smooth overall 0..1 progress fraction."""
-    if pct is None:
-        return 0.25
-    frac = max(0.0, min(1.0, pct / 100.0))
-    if "yüklənir" in stage or "extract" in stage.lower():
-        return 0.10 + 0.15 * frac
-    if "analiz" in stage.lower():
-        return 0.25 + 0.10 * frac
-    if "emal" in stage.lower() or "təkmilləşdir" in stage.lower() or "bərpa" in stage.lower():
-        return 0.35 + 0.50 * frac
-    if "birləş" in stage.lower() or "yaradılır" in stage.lower():
-        return 0.85 + 0.12 * frac
-    return 0.20 + 0.72 * frac
-
-
-def _run_job_stream(
-    kind: str,
-    source_file: str,
-    target_file: str,
-    options: Dict[str, Any],
-    nsfw_enabled: bool,
-    progress: Optional[Any] = None,
-) -> Generator[Tuple[Optional[str], str, str], None, None]:
-    """Run a FaceFusion job and yield live (output_path, status_markdown, log_text)."""
-    log_buf = _LogBuffer(maxlen=120)
-    events: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
-    result_holder: Dict[str, Any] = {}
-
-    def report(fraction: float, desc: str) -> None:
-        if progress is not None:
-            try:
-                progress(max(0.0, min(1.0, fraction)), desc=desc)
-            except Exception:  # noqa: BLE001
-                pass
-
-    def _emit_status(status: str, line: str, frac: Optional[float] = None, is_prog: bool = False, stage: str = "") -> None:
-        log_buf.append(line, is_progress=is_prog, stage=stage)
-        if frac is not None:
-            report(frac, status)
-        events.put(("update", (status, log_buf.text())))
-
-    def _worker() -> None:
-        workdir: Optional[Path] = None
-        try:
-            _emit_status("⏳ FaceFusion hazırlanır...", "[job] FaceFusion mühiti yoxlanılır...", 0.03)
-            ensure_facefusion()
-
-            source_path = Path(source_file)
-            target_path = Path(target_file)
-            if not source_path.is_file():
-                raise FriendlyError("Mənbə şəkli tapılmadı.")
-            if not target_path.is_file():
-                raise FriendlyError("Hədəf fayl tapılmadı.")
-
-            model = options.get("model")
-            if model not in MODEL_META:
-                raise FriendlyError(f"Naməlum model: `{model}`. Mövcud modellər: {', '.join(MODEL_ORDER)}.")
-            if options.get("mask_mode", "box") not in MASK_TYPES:
-                raise FriendlyError(f"Naməlum mask tipi: `{options.get('mask_mode')}`.")
-            if options.get("mouth_mode", DEFAULT_MOUTH_MODE) not in MOUTH_MODES:
-                raise FriendlyError(f"Naməlum ağız/dodaq seçimi: `{options.get('mouth_mode')}`.")
-            opts = dict(options)
-            if opts.get("pixel_boost") not in MODEL_BOOSTS[model]:
-                opts["pixel_boost"] = MODEL_DEFAULT_BOOST[model]
-            opts = _normalize_pipeline_options(opts)
-
-            for binary in ("ffmpeg", "ffprobe", "curl"):
-                if shutil.which(binary) is None:
-                    raise FriendlyError(
-                        f"`{binary}` tapılmadı. Space-in `packages.txt` faylında ffmpeg və curl olduğundan əmin olun."
-                    )
-
-            source_ext = source_path.suffix.lower()
-            target_ext = target_path.suffix.lower()
-            if source_ext not in SOURCE_IMAGE_EXTENSIONS:
-                raise FriendlyError(
-                    f"Mənbə şəklin formatı dəstəklənmir ({source_ext or 'uzantısız'}). JPG, PNG, WEBP və ya BMP yükləyin."
-                )
-
-            if kind == "image":
-                if target_ext not in TARGET_IMAGE_EXTENSIONS:
-                    raise FriendlyError(
-                        f"Hədəf şəklin formatı dəstəklənmir ({target_ext or 'uzantısız'}). JPG, PNG, WEBP və ya BMP yükləyin."
-                    )
-            else:
-                if target_ext not in TARGET_VIDEO_EXTENSIONS:
-                    raise FriendlyError(
-                        f"Hədəf videonun formatı dəstəklənmir ({target_ext or 'uzantısız'}). "
-                        "MP4, MOV, MKV, WEBM, M4V və ya AVI yükləyin."
-                    )
-                duration = _probe_video_duration(target_path)
-                if duration is not None and duration > MAX_VIDEO_SECONDS:
-                    raise FriendlyError(
-                        f"Video {duration:.1f} saniyədir, maksimum icazə verilən uzunluq {MAX_VIDEO_SECONDS:.0f} saniyədir. "
-                        "Videonu qısaldıb yenidən yükləyin (limit `MAX_VIDEO_SECONDS` dəyişəni ilə artırıla bilər)."
-                    )
-                if duration is not None:
-                    _emit_status(
-                        f"🎬 Video uzunluğu: {duration:.1f} san",
-                        f"[job] Hədəf video uzunluğu: {duration:.1f} san",
-                        0.06,
-                    )
-
-            job_id = uuid.uuid4().hex[:12]
-            workdir = WORK_ROOT / job_id
-            input_dir = workdir / "input"
-            output_dir = workdir / "output"
-            temp_dir = workdir / "temp"
-            jobs_dir = workdir / "jobs"
-            input_dir.mkdir(parents=True, exist_ok=True)
-            output_dir.mkdir(parents=True, exist_ok=True)
-
-            source_copy = input_dir / f"source{source_ext}"
-            target_copy = input_dir / f"target{target_ext}"
-            shutil.copyfile(source_path, source_copy)
-            shutil.copyfile(target_path, target_copy)
-            if kind == "video":
-                normalized_mp4 = input_dir / "target_cfr.mp4"
-                target_copy = _normalize_video_if_needed(
-                    target_copy,
-                    normalized_mp4,
-                    lambda msg: _emit_status("🛠️ Video FPS düzəldilir...", msg, 0.07),
-                )
-                target_ext = target_copy.suffix.lower()
-            output_path = output_dir / f"result{target_ext}"
-
-            cmd = _build_job_command(kind, source_copy, target_copy, output_path, opts, temp_dir, jobs_dir, nsfw_enabled)
-
-            if _PREFETCH_STARTED and not _PREFETCH_DONE.is_set():
-                _emit_status(
-                    "⬇️ İlkin modellər endirilir, gözləyin...",
-                    "[job] İlkin model yükləməsinin tamamlanması gözlənilir...",
-                    0.08,
-                )
-                while not _PREFETCH_DONE.is_set():
-                    prefetch_tail = _get_prefetch_log_text().splitlines()
-                    if prefetch_tail:
-                        last_pf = prefetch_tail[-1]
-                        _emit_status(f"⬇️ Ön-yükləmə: {last_pf}", last_pf, 0.10, is_prog=True, stage="prefetch")
-                    _PREFETCH_DONE.wait(timeout=1.0)
-
-            device_info = GPU_NAME or ("CUDA GPU" if IS_GPU else "CPU")
-            if not is_model_cached(model):
-                size_text = _format_size(MODEL_META[model]["size_mb"])
-                _emit_status(
-                    f"⬇️ `{model}` modeli ilk dəfə endirilir (~{size_text})...",
-                    f"[job {job_id}] `{model}` endirilir (~{size_text}) | Cihaz: {device_info} | Thread: {EXECUTION_THREAD_COUNT}",
-                    0.12,
-                )
-            else:
-                _emit_status(
-                    f"🚀 Model yüklənir və emal başlayır ({device_info})...",
-                    f"[job {job_id}] Başladı | Model: {model} | Cihaz: {device_info} | Provayder: {EXECUTION_PROVIDERS} | Thread: {EXECUTION_THREAD_COUNT}",
-                    0.15,
-                )
-
-            started_at = time.time()
-
-            def _on_subproc_event(pct: Optional[int], stage: str, formatted: str, is_prog: bool) -> None:
-                if pct is not None:
-                    rem = 100 - pct
-                    status = f"⚙️ **{stage}:** {pct}% (qalan: {rem}%)"
-                    frac = _stage_progress_fraction(stage, pct)
-                else:
-                    status = f"⚙️ **{stage}...**"
-                    frac = None
-                _emit_status(status, formatted, frac=frac, is_prog=is_prog, stage=stage)
-
-            with RUN_LOCK:
-                returncode, raw_log = run_facefusion(
-                    cmd,
-                    JOB_TIMEOUT_SECONDS,
-                    on_event=_on_subproc_event,
-                    log_prefix=f"[job {job_id}]",
-                )
-            elapsed = time.time() - started_at
-
-            if returncode != 0 or not output_path.is_file():
-                cleaned = clean_log(raw_log)
-                raise FriendlyError(_explain_failure(returncode, cleaned, nsfw_enabled))
-
-            _emit_status("📦 Nəticə hazırlanır...", f"[job {job_id}] Tamamlandı ({elapsed:.1f} san). Fayl hazırlanır...", 0.98)
-            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-            _cleanup_old_outputs()
-            final_path = OUTPUT_DIR / f"{kind}-{job_id}{target_ext}"
-            shutil.move(str(output_path), str(final_path))
-            result_holder["output_path"] = str(final_path)
-            result_holder["elapsed"] = elapsed
-            result_holder["options"] = opts
-        except FriendlyError as exc:
-            result_holder["error"] = str(exc)
-        except Exception as exc:  # noqa: BLE001
-            result_holder["error"] = f"Gözlənilməz xəta: {type(exc).__name__}: {exc}"
-        finally:
-            if workdir is not None:
-                shutil.rmtree(workdir, ignore_errors=True)
-            events.put(("done", None))
-
-    worker = threading.Thread(target=_worker, daemon=True)
-    worker.start()
-
-    last_status = "⏳ Başladılır..."
-    last_log = ""
-    last_yield_time = 0.0
-
-    while True:
-        try:
-            event_type, payload = events.get(timeout=0.35)
-        except queue.Empty:
-            continue
-
-        if event_type == "done":
-            break
-
-        last_status, last_log = payload
-        now = time.time()
-        if now - last_yield_time >= 0.25:
-            yield None, last_status, last_log
-            last_yield_time = now
-
-    worker.join(timeout=5)
-    final_log = log_buf.text()
-
-    if "error" in result_holder:
-        yield None, f"❌ {result_holder['error']}", final_log
-        return
-
-    report(1.0, "Hazırdır!")
-    opts = result_holder["options"]
-    success_msg = _success_message(
-        result_holder["elapsed"],
-        opts["model"],
-        opts["pixel_boost"],
-        opts["mouth_mode"],
-        opts["face_enhancer_model"],
-        opts["expression_restorer_model"],
-        opts["tracker_score"],
-    )
-    yield result_holder["output_path"], success_msg, final_log
-
-
-# --------------------------------------------------------------------------
-# Gradio handlers
-# --------------------------------------------------------------------------
 
 def on_model_change(model: str) -> Tuple[Any, str]:
     if model not in MODEL_META:
@@ -2045,69 +1489,69 @@ def on_detector_model_change(detector_model: str) -> Any:
 def build_pipeline_controls() -> Dict[str, Any]:
     with gr.Row():
         detector_model = gr.Dropdown(
-            choices=FACE_DETECTOR_MODELS,
+            choices=[("全部模型" if m == "many" else m, m) for m in FACE_DETECTOR_MODELS],
             value=DEFAULT_FACE_DETECTOR_MODEL,
-            label="Face Detector Model",
-            info="yolo_face sürətli və video üçün stabildir; retinaface/scrfd daha dəqiq, yunet yüngüldür; many hamısını işlədir.",
+            label="人脸检测模型",
+            info="默认模型速度较快，选择全部模型会增加耗时。",
         )
         detector_size = gr.Dropdown(
             choices=FACE_DETECTOR_SIZES[DEFAULT_FACE_DETECTOR_MODEL],
             value=DEFAULT_FACE_DETECTOR_SIZE,
-            label="Face Detector Size",
-            info="Detektor giriş ölçüsü (default: 640x640).",
+            label="检测分辨率",
+            info="仅用于人脸检测，不改变成片尺寸。",
         )
         detector_score = gr.Slider(
             0.0,
             1.0,
             value=DEFAULT_FACE_DETECTOR_SCORE,
             step=0.05,
-            label="Face Detector Score",
-            info="Aşağı hədd = daha çox üz tapılır (videoda itib-gəlməni azaldır).",
+            label="人脸检测阈值",
+            info="降低阈值可以减少漏检，也可能增加误检。",
         )
     with gr.Row():
         detector_angles = gr.Dropdown(
             choices=DETECTOR_ANGLE_VALUES,
             value=list(DEFAULT_FACE_DETECTOR_ANGLES),
             multiselect=True,
-            label="Detector Bucaqları (angles)",
-            info="0 = düz üz. 90/180/270 əyilmiş/çevrilmiş kadrlarda üzü tapır, amma hər bucaq deteksiyanı ayrıca işlədir (yavaşladır).",
+            label="检测角度",
+            info="正脸选 0°。角度越多，检测耗时越长。",
         )
         tracker_score = gr.Slider(
             0.0,
             0.5,
             value=DEFAULT_FACE_TRACKER_SCORE,
             step=0.05,
-            label="Face Tracker Score",
-            info="0 = tracker söndürülür. >0 qonşu kadrlardan itmiş üzü bərpa edir (video üçün tövsiyə olunur).",
+            label="人脸跟踪阈值",
+            info="用于找回相邻帧中短暂丢失的人脸，设为 0 关闭。",
         )
         reference_distance = gr.Slider(
             0.0,
             1.0,
             value=DEFAULT_REFERENCE_FACE_DISTANCE,
             step=0.05,
-            label="Reference Face Distance",
-            info="reference seçim rejimində uyğunluq həddi. Böyük dəyər = daha stabil, kiçik = daha ciddi.",
+            label="参考脸距离",
+            info="仅在参考脸模式下有效。数值越小，匹配越严格。",
         )
     with gr.Row():
         landmarker_model = gr.Dropdown(
-            choices=FACE_LANDMARKER_MODELS,
+            choices=[("全部模型" if m == "many" else m, m) for m in FACE_LANDMARKER_MODELS],
             value=DEFAULT_FACE_LANDMARKER_MODEL,
-            label="Face Landmarker Model",
-            info="2dfan4 standartdır; peppa_wutz/hrffa alternativdir; many hamısını işlədir.",
+            label="人脸关键点模型",
+            info="用于定位眼睛、鼻子和嘴部等特征。",
         )
         enhancer_model = gr.Dropdown(
-            choices=[(f"{DISABLED_MODEL} — aktiv deyil", DISABLED_MODEL)]
+            choices=[("关闭", DISABLED_MODEL)]
             + [(model, model) for model in FACE_ENHANCER_MODELS],
             value=DEFAULT_FACE_ENHANCER_MODEL,
-            label="Face Enhancer Model",
-            info="Seçilərsə face_enhancer processoru işə düşür (L4-də rahat işləyir, daha keyfiyyətli).",
+            label="人脸增强模型",
+            info="开启后对处理区域进行细节修复。",
         )
         expression_model = gr.Dropdown(
-            choices=[(f"{DISABLED_MODEL} — aktiv deyil", DISABLED_MODEL)]
+            choices=[("关闭", DISABLED_MODEL)]
             + [(model, model) for model in EXPRESSION_RESTORER_MODELS],
             value=DEFAULT_EXPRESSION_RESTORER_MODEL,
-            label="Expression Restorer Model",
-            info="Seçilərsə expression_restorer processoru hədəfin mimikasını qoruyur.",
+            label="表情还原模型",
+            info="开启后尝试保留目标人物的表情。",
         )
     with gr.Row():
         temporal_consistency = gr.Slider(
@@ -2115,16 +1559,16 @@ def build_pipeline_controls() -> Dict[str, Any]:
             1.0,
             value=DEFAULT_FACE_SWAPPER_TEMPORAL_CONSISTENCY,
             step=0.05,
-            label="Face Swapper — Temporal Consistency",
-            info="Kadrlar arası titrəməni azaldır (optik axın + landmark/mask/çıxış stabilləşdirməsi). 0.35 standart; 0 = söndürülür. Videoda tövsiyə olunur.",
+            label="帧间稳定强度",
+            info="减轻视频中的轮廓抖动，设为 0 关闭。",
         )
         identity_lock = gr.Slider(
             0.0,
             1.0,
             value=DEFAULT_FACE_SWAPPER_IDENTITY_LOCK,
             step=0.05,
-            label="Face Swapper — Identity Lock",
-            info="Üz trekinin əvvəlindəki identity embedding-ə bağlayır (identity drift-i azaldır). 0.5 standart; 0 = söndürülür.",
+            label="身份锁定强度",
+            info="减少同一片段内的身份漂移，设为 0 关闭。",
         )
     with gr.Row():
         texture_strength = gr.Slider(
@@ -2132,24 +1576,24 @@ def build_pipeline_controls() -> Dict[str, Any]:
             1.0,
             value=DEFAULT_FACE_ENHANCER_TEXTURE_STRENGTH,
             step=0.05,
-            label="Face Enhancer — Texture Strength",
-            info="Təkmilləşdirilmiş üzə orijinal dəri teksturasını qaytarır, «plastik görünüş»ü azaldır (2K/4K/8K detalları qorunur). 0.35 standart; yalnız Face Enhancer seçildikdə tətbiq olunur.",
+            label="纹理保留强度",
+            info="启用人脸增强时，保留皮肤的原始纹理。",
         )
         color_match = gr.Slider(
             0.0,
             1.0,
             value=DEFAULT_FACE_ENHANCER_COLOR_MATCH,
             step=0.05,
-            label="Face Enhancer — Color Match",
-            info="Təkmilləşdirilmiş üzün işıq/rəng statistikasını orijinal üzlə uyğunlaşdırır. 0.5 standart; 0 = söndürülür.",
+            label="色彩匹配强度",
+            info="启用人脸增强时，让亮度和颜色更接近原片。",
         )
         mask_feather = gr.Slider(
             0,
             100,
             value=DEFAULT_FACE_ENHANCER_MASK_FEATHER,
             step=5,
-            label="Face Enhancer — Mask Feather",
-            info="Təkmilləşdirmə maskasının kənarını yumşaldır, kadrla tikişsiz birləşmə verir. 20 standart; 0 = sərt kənar.",
+            label="蒙版羽化宽度",
+            info="启用人脸增强时，柔化边缘。设为 0 保留硬边。",
         )
     return {
         "detector_model": detector_model,
@@ -2157,15 +1601,15 @@ def build_pipeline_controls() -> Dict[str, Any]:
         "detector_score": detector_score,
         "detector_angles": detector_angles,
         "tracker_score": tracker_score,
-        "reference_distance": reference_distance,
+        "reference_face_distance": reference_distance,
         "landmarker_model": landmarker_model,
-        "enhancer_model": enhancer_model,
-        "expression_model": expression_model,
-        "temporal_consistency": temporal_consistency,
-        "identity_lock": identity_lock,
-        "texture_strength": texture_strength,
-        "color_match": color_match,
-        "mask_feather": mask_feather,
+        "face_enhancer_model": enhancer_model,
+        "expression_restorer_model": expression_model,
+        "face_swapper_temporal_consistency": temporal_consistency,
+        "face_swapper_identity_lock": identity_lock,
+        "face_enhancer_texture_strength": texture_strength,
+        "face_enhancer_color_match": color_match,
+        "face_enhancer_mask_feather": mask_feather,
     }
 
 
@@ -2175,450 +1619,348 @@ def _effective_nsfw(value: Any) -> bool:
     return bool(value)
 
 
-def _success_message(
-    elapsed: float,
-    model: str,
-    pixel_boost: str,
-    mouth_mode: str,
-    face_enhancer_model: str = DISABLED_MODEL,
-    expression_restorer_model: str = DISABLED_MODEL,
-    tracker_score: float = 0.0,
-) -> str:
-    mouth_short = MOUTH_MODES.get(mouth_mode, MOUTH_MODES[DEFAULT_MOUTH_MODE])["short"]
-    extras = [f"tracker score: {_clamp_step(tracker_score, 0.0, 0.5):.2f}"]
-    if face_enhancer_model and face_enhancer_model != DISABLED_MODEL:
-        extras.append(f"enhancer: `{face_enhancer_model}`")
-    if expression_restorer_model and expression_restorer_model != DISABLED_MODEL:
-        extras.append(f"expression: `{expression_restorer_model}`")
-    return (
-        f"✅ Hazırdır — {elapsed:.1f} saniyə. Model: `{model}`, pixel boost: `{pixel_boost}`, "
-        f"ağız/dodaq: {mouth_short}, " + ", ".join(extras) + "."
+# A browser session can only pause its own active video.
+_PAUSES: dict[str, threading.Event] = {}
+_PAUSE_LOCK = threading.Lock()
+
+
+def request_pause(request: gr.Request) -> str:
+    with _PAUSE_LOCK:
+        flag = _PAUSES.get(request.session_hash)
+        if flag is None:
+            return "当前页面没有正在处理的视频任务。"
+        flag.set()
+    return "已请求暂停。正在处理的片段会先完成并保存，合并阶段会继续到结束。"
+
+
+def _failure(code: int, log: str) -> str:
+    message = log.lower()
+    if code == 124:
+        return f"单段运行超过 {JOB_TIMEOUT_SECONDS} 秒。可提高 JOB_TIMEOUT_SECONDS 后重启续跑。"
+    if code == 3:
+        return "内容检查未通过，任务已停止。"
+    if "no space left" in message:
+        return "磁盘空间不足，腾出空间后重新提交可续跑。"
+    if any(word in message for word in ("out of memory", "cudnn_status_alloc_failed", "bad_alloc")):
+        return "内存或显存不足，请减少并发线程，或降低处理分辨率。"
+    if any(word in message for word in ("download", "connection", "http error")):
+        return "模型下载未完成，请检查网络和磁盘空间，然后重试。"
+    if "face" in message and ("not detected" in message or "no face" in message):
+        return "未检测到可用的人脸，请检查素材和检测设置。"
+    return f"处理失败，退出码 {code}。可在启动程序的终端查看原始诊断信息。"
+
+
+def _render(kind, source, target, output, work, options, enabled, notify, index=1, total=1):
+    command = _build_job_command(kind, source, target, output, options, work / "temp",
+                                 work / "jobs", enabled)
+    prefix = f"第 {index}/{total} 段 · " if kind == "video" else ""
+    reference = None
+    if kind == "video" and options["selector_mode"] == "reference":
+        reference = target.with_name("000000.mp4")
+    previous = None
+
+    def update(pct, stage, _line, _is_progress):
+        nonlocal previous
+        if pct is not None and (stage, pct) != previous:
+            previous = (stage, pct)
+            notify(f"{prefix}{stage} · {pct}%", stage)
+
+    rc, log = run_facefusion(command, JOB_TIMEOUT_SECONDS, on_event=update,
+                             log_prefix=f"[{kind} {index}/{total}]", reference_path=reference)
+    if rc or not output.is_file() or output.stat().st_size == 0:
+        raise FriendlyError(prefix + _failure(rc, clean_log(log)))
+
+
+def _process(kind, source, target, options, enabled, seconds, notify, stop):
+    if not source or not target:
+        raise FriendlyError("请先选择源人脸照片和目标素材。")
+    source, target = Path(source).resolve(), Path(target).resolve()
+    if not source.is_file() or not target.is_file():
+        raise FriendlyError("找不到上传的素材，请重新选择文件。")
+    if source.suffix.lower() not in SOURCE_IMAGE_EXTENSIONS:
+        raise FriendlyError("源照片格式不支持，请选择 JPG、PNG、WebP、BMP 或 TIFF 图片。")
+    extensions = TARGET_VIDEO_EXTENSIONS if kind == "video" else TARGET_IMAGE_EXTENSIONS
+    if target.suffix.lower() not in extensions:
+        raise FriendlyError("目标文件格式不支持，可用格式为 " + "、".join(sorted(extensions)))
+    for binary in ("ffmpeg", "ffprobe", "curl"):
+        if not shutil.which(binary):
+            raise FriendlyError(f"缺少 {binary}，请按安装说明补齐系统组件。")
+    model = options["model"]
+    if model not in MODEL_META or options["mask_mode"] not in MASK_TYPES or options["mouth_mode"] not in MOUTH_MODES:
+        raise FriendlyError("模型或蒙版参数无效，请重新选择。")
+    if options["pixel_boost"] not in MODEL_BOOSTS[model]:
+        options["pixel_boost"] = MODEL_DEFAULT_BOOST[model]
+    options = _normalize_pipeline_options(options)
+    if kind == "video":
+        check_duration(probe(target).seconds, MAX_VIDEO_SECONDS)
+    notify("正在准备处理环境，首次使用需要联网下载运行文件…")
+    try:
+        ensure_facefusion()
+    except RuntimeError as error:
+        raise FriendlyError("运行环境准备失败，请检查 GitHub 连接、磁盘空间和终端日志。") from error
+    if _PREFETCH_STARTED and not _PREFETCH_DONE.is_set():
+        notify("正在等待模型预加载…")
+        _PREFETCH_DONE.wait()
+    if not is_model_cached(model):
+        notify(f"首次处理时将下载 {model} 和所需的共享模型。")
+    if kind == "image":
+        with tempfile.TemporaryDirectory(dir=WORK_ROOT) as tmp:
+            work = Path(tmp)
+            output = work / "result.png"
+            _render("image", source, target, output, work, options, enabled, notify)
+            saved = OUTPUT_DIR / f"image-{uuid.uuid4().hex}.png"
+            shutil.move(output, saved)
+            return saved
+    if seconds not in (60, 120, 300, 600):
+        raise FriendlyError("请从列表中选择分段长度。")
+
+    def render(clip, output, work, index, total):
+        _render("video", source, clip, output, work, options, enabled, notify, index, total)
+
+    settings = {
+        "pipeline": options, "content_filter": enabled, "runtime": FACEFUSION_COMMIT,
+        "strategy": WORKFLOW_STRATEGY, "diffusion_model": _diffusion_model_ref(),
+        "diffusion_kind": os.environ.get("FACEFUSION_DIFFUSION_KIND", ""),
+    }
+    return process_video(
+        source=source, video=target, jobs=JOBS_DIR, outputs=OUTPUT_DIR, settings=settings,
+        seconds=seconds, output_fps=options.get("video_fps"), limit=MAX_VIDEO_SECONDS,
+        emit=notify, stop=stop.is_set, render=render,
     )
 
 
-def _pipeline_options(
-    detector_model: str,
-    detector_size: str,
-    detector_score: float,
-    detector_angles: Any,
-    tracker_score: float,
-    landmarker_model: str,
-    face_enhancer_model: str,
-    expression_restorer_model: str,
-    reference_face_distance: float,
-    temporal_consistency: float,
-    identity_lock: float,
-    enhancer_texture_strength: float,
-    enhancer_color_match: float,
-    enhancer_mask_feather: float,
-) -> Dict[str, Any]:
-    return {
-        "detector_model": detector_model,
-        "detector_size": detector_size,
-        "detector_score": detector_score,
-        "detector_angles": detector_angles or ["0"],
-        "tracker_score": tracker_score,
-        "landmarker_model": landmarker_model,
-        "face_enhancer_model": face_enhancer_model or DISABLED_MODEL,
-        "expression_restorer_model": expression_restorer_model or DISABLED_MODEL,
-        "reference_face_distance": reference_face_distance,
-        "face_swapper_temporal_consistency": temporal_consistency,
-        "face_swapper_identity_lock": identity_lock,
-        "face_enhancer_texture_strength": enhancer_texture_strength,
-        "face_enhancer_color_match": enhancer_color_match,
-        "face_enhancer_mask_feather": enhancer_mask_feather,
-    }
+def _run_job_stream(kind: str, source, target, options: dict, enabled: bool, seconds: int,
+                    session: str) -> Generator[tuple[Optional[str], str, str], None, None]:
+    messages = queue.SimpleQueue()
+    log = _LogBuffer(maxlen=30)
+    pause = threading.Event()
+
+    def notify(line, stage=""):
+        messages.put(("progress", line, stage))
+
+    def worker():
+        started = time.monotonic()
+        try:
+            with RUN_LOCK:
+                if kind == "video":
+                    with _PAUSE_LOCK:
+                        _PAUSES[session] = pause
+                try:
+                    output = _process(kind, source, target, options, enabled, seconds, notify, pause)
+                finally:
+                    if kind == "video":
+                        with _PAUSE_LOCK:
+                            _PAUSES.pop(session, None)
+            elapsed = _format_duration(time.monotonic() - started)
+            _safe_print(f"[任务完成] {output}")
+            messages.put(("success", f"已完成 · 本次用时 {elapsed}", str(output)))
+        except Paused as error:
+            messages.put(("paused", str(error), None))
+        except (VideoError, FriendlyError) as error:
+            messages.put(("error", str(error), None))
+        except Exception as error:
+            traceback.print_exc()
+            detail = ("磁盘空间不足，请清理磁盘后重试。" if isinstance(error, OSError) and error.errno == 28
+                      else "处理遇到异常，请查看终端日志。已保存的断点可以继续使用。")
+            messages.put(("error", detail, None))
+
+    yield None, "正在排队…", ""
+    threading.Thread(target=worker, name="facefusion-job", daemon=True).start()
+    while True:
+        event, line, value = messages.get()
+        if event == "progress":
+            log.append(line, is_progress=bool(value), stage=value)
+            if messages.empty():
+                yield None, line, log.text()
+        else:
+            line = ("任务停止 · " if event == "error" else "") + line
+            log.append(line)
+            if value:
+                log.append(f"已保存到 {value}")
+            yield value, line, log.text()
+            return
 
 
-@gpu_decorator(duration=120)
-def handle_image(
-    source_file: Optional[str],
-    target_file: Optional[str],
-    model: str,
-    pixel_boost: str,
-    selector_mode: str,
-    mask_mode: str,
-    mouth_mode: str,
-    detector_model: str,
-    detector_size: str,
-    detector_score: float,
-    detector_angles: Any,
-    tracker_score: float,
-    landmarker_model: str,
-    face_enhancer_model: str,
-    expression_restorer_model: str,
-    reference_face_distance: float,
-    temporal_consistency: float,
-    identity_lock: float,
-    enhancer_texture_strength: float,
-    enhancer_color_match: float,
-    enhancer_mask_feather: float,
-    image_quality: float,
-    image_scale: float,
-    nsfw_filter: bool,
-    progress: gr.Progress = gr.Progress(),
-) -> Generator[Tuple[Optional[str], str, str], None, None]:
-    if not source_file:
-        yield None, "❌ Əvvəlcə mənbə üz şəkli yükləyin.", ""
-        return
-    if not target_file:
-        yield None, "❌ Əvvəlcə hədəf şəkil yükləyin.", ""
-        return
+def _handler(kind: str, fields: list[str]):
+    def submit(request: gr.Request, source, target, enabled, *values):
+        options = dict(zip(fields, values, strict=True))
+        seconds = int(options.pop("segment_seconds", 300))
+        if kind == "video":
+            fps = options.pop("fps")
+            options["video_fps"] = None if fps == "auto" else int(fps)
+        yield from _run_job_stream(kind, source, target, options, _effective_nsfw(enabled),
+                                   seconds, request.session_hash)
 
-    options = {
-        "model": model,
-        "pixel_boost": pixel_boost,
-        "selector_mode": selector_mode,
-        "mask_mode": mask_mode,
-        "mouth_mode": mouth_mode,
-        **_pipeline_options(
-            detector_model,
-            detector_size,
-            detector_score,
-            detector_angles,
-            tracker_score,
-            landmarker_model,
-            face_enhancer_model,
-            expression_restorer_model,
-            reference_face_distance,
-            temporal_consistency,
-            identity_lock,
-            enhancer_texture_strength,
-            enhancer_color_match,
-            enhancer_mask_feather,
-        ),
-        "image_quality": image_quality,
-        "image_scale": image_scale,
-    }
-    yield from _run_job_stream("image", source_file, target_file, options, _effective_nsfw(nsfw_filter), progress)
+    return gpu_decorator(duration=300 if kind == "video" else 120)(submit)
 
-
-@gpu_decorator(duration=300)
-def handle_video(
-    source_file: Optional[str],
-    target_file: Optional[str],
-    model: str,
-    pixel_boost: str,
-    selector_mode: str,
-    mask_mode: str,
-    mouth_mode: str,
-    detector_model: str,
-    detector_size: str,
-    detector_score: float,
-    detector_angles: Any,
-    tracker_score: float,
-    landmarker_model: str,
-    face_enhancer_model: str,
-    expression_restorer_model: str,
-    reference_face_distance: float,
-    temporal_consistency: float,
-    identity_lock: float,
-    enhancer_texture_strength: float,
-    enhancer_color_match: float,
-    enhancer_mask_feather: float,
-    video_quality: float,
-    fps_choice: str,
-    nsfw_filter: bool,
-    progress: gr.Progress = gr.Progress(),
-) -> Generator[Tuple[Optional[str], str, str], None, None]:
-    if not source_file:
-        yield None, "❌ Əvvəlcə mənbə üz şəkli yükləyin.", ""
-        return
-    if not target_file:
-        yield None, "❌ Əvvəlcə hədəf video yükləyin.", ""
-        return
-
-    video_fps = None if fps_choice == "Orijinal" else int(fps_choice)
-    options = {
-        "model": model,
-        "pixel_boost": pixel_boost,
-        "selector_mode": selector_mode,
-        "mask_mode": mask_mode,
-        "mouth_mode": mouth_mode,
-        **_pipeline_options(
-            detector_model,
-            detector_size,
-            detector_score,
-            detector_angles,
-            tracker_score,
-            landmarker_model,
-            face_enhancer_model,
-            expression_restorer_model,
-            reference_face_distance,
-            temporal_consistency,
-            identity_lock,
-            enhancer_texture_strength,
-            enhancer_color_match,
-            enhancer_mask_feather,
-        ),
-        "video_quality": video_quality,
-        "video_fps": video_fps,
-    }
-    yield from _run_job_stream("video", source_file, target_file, options, _effective_nsfw(nsfw_filter), progress)
-
-
-# --------------------------------------------------------------------------
-# UI
-# --------------------------------------------------------------------------
 
 USAGE_RULES = """
-- Yalnız **özünüzə məxsus** və ya **açıq razılıq aldığınız** şəxslərin media fayllarını yükləyin.
-- **Yetkinlik yaşına çatmayan şəxslərin** təsvirləri ilə heç bir emal qadağandır.
-- **Razılığı olmayan** intim/NSFW kontent və ya başqasını aldadmaq, təqlid etmək, zərər vermək məqsədi ilə istifadə qadağandır.
-- NSFW filtrini söndürmək yalnız qanuni və razılıqlı kontent üçün nəzərdə tutulub; məsuliyyət tamamilə istifadəçinin üzərindədir.
-- Yüklədiyiniz fayllar emal üçün müvəqqəti qovluqda saxlanılır və emaldan sonra silinir; nəticələr də müəyyən müddətdən sonra təmizlənir.
-- FaceFusion və istifadə olunan modellərin öz lisenziyaları (OpenRAIL-AS, bəzi modellər üçün Non-Commercial) var; kommersiya istifadəsindən əvvəl lisenziyaları yoxlayın.
+请仅使用本人拥有或当事人明确授权的素材。禁止处理涉及未成年人的图像或视频，
+禁止未经同意的私密内容、冒充他人、欺骗或伤害他人。请遵守当地法律和各模型的许可条款。
+
+本地会保存上传缓存、未完成任务的分段和输出文件。合并成功后会删除本次任务的中间视频，
+保留成片与校验记录。文件位置和清理方法见项目说明。
 """
 
-NSFW_LABEL = "🛡️ NSFW filtri aktivdir (tövsiyə olunur)"
-NSFW_INFO = (
-    "Söndürsəniz FaceFusion-un kontent analizatoru işləməyəcək. "
-    "Yalnız 18+ və razılıqlı, qanuni kontent üçün söndürün."
-)
+# Gradio 5.50.0 has no Blocks locale option. Use the same changeLocale
+# export as its own settings dialog. The bundle name is pinned and tested.
+CHINESE_JS = """
+async () => {
+    document.documentElement.lang = "zh-CN";
+    const module = new URL("./assets/init-CYI6iZYC.js", document.baseURI);
+    const {e: changeLocale} = await import(module.href);
+    changeLocale("zh-CN");
+}
+"""
+CSS = """
+.gradio-container {box-sizing:border-box !important; width:100% !important; min-width:0 !important; max-width:min(1300px, 100vw) !important; margin: 0 auto; padding: 12px 24px 22px !important;}
+.gradio-container, .gradio-container * {font-family: "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif;}
+.gradio-container footer {display:none !important}
+#banner {display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px;
+         padding:4px 0 15px; border-bottom:1px solid var(--border-color-primary)}
+#banner h1 {font-size:26px; font-weight:750; line-height:1.45; letter-spacing:-.02em; margin:0}
+#banner h1 span {color:#087e75}
+#banner small {font-size:13px; color:var(--body-text-color-subdued); line-height:1.8}
+#device {border:1px solid #087e755e; border-radius:30px; background:#14b8a611;
+         color:var(--body-text-color); padding:6px 14px; font-size:13px}
+#device:before {content:""; display:inline-block; background:#087e75; width:8px; height:8px;
+                border-radius:50%; margin-right:8px}
+.run {min-height:46px !important; font-weight:650 !important}
+.hint {line-height:1.65; color:var(--body-text-color-subdued); font-size:13px}
+@media(max-width:650px){.gradio-container .block, .gradio-container .form, .gradio-container .column {min-width:0!important; max-width:100%} .gradio-container{padding:10px 12px 24px !important} #banner h1{font-size:22px}}
+"""
+
+
+def _input_image(label):
+    return gr.Image(label=label, type="filepath", sources=["upload"], format="png",
+                    height=205, min_width=195, show_label=True, show_share_button=False)
+
+
+def _tab(kind: str):
+    video = kind == "video"
+    fields = {}
+    with gr.Row(equal_height=False):
+        with gr.Column(scale=3, min_width=270):
+            gr.Markdown("### 1　选择素材")
+            with gr.Row():
+                source = _input_image("源人脸照片")
+                if video:
+                    target = gr.File(label="目标视频", type="filepath", file_count="single", min_width=195,
+                                     file_types=sorted(TARGET_VIDEO_EXTENSIONS), height=205)
+                else:
+                    target = _input_image("目标图片")
+            gr.Markdown("### 2　设置输出")
+            with gr.Row():
+                fields["model"] = gr.Dropdown(min_width=140, choices=MODEL_ORDER, value=DEFAULT_MODEL, label="换脸模型")
+                fields["pixel_boost"] = gr.Dropdown(min_width=140, choices=MODEL_BOOSTS[DEFAULT_MODEL],
+                    value=MODEL_DEFAULT_BOOST[DEFAULT_MODEL], label="人脸处理分辨率")
+            info = gr.Markdown(model_info_markdown(DEFAULT_MODEL), elem_classes=["hint"])
+            fields["model"].change(on_model_change, fields["model"], [fields["pixel_boost"], info],
+                                   queue=False, show_progress="hidden", api_name=False)
+            if video:
+                with gr.Row():
+                    fields["segment_seconds"] = gr.Dropdown(
+                        choices=[(f"{n} 分钟", n * 60) for n in (1, 2, 5, 10)],
+                        value=300, label="每段长度", min_width=125)
+                    fields["fps"] = gr.Dropdown(choices=VIDEO_FPS_CHOICES, value="auto",
+                                                label="输出帧率", min_width=125)
+                    fields["video_quality"] = gr.Slider(0, 100, value=80, step=1,
+                                                         label="视频质量", min_width=140)
+            else:
+                with gr.Row():
+                    fields["image_quality"] = gr.Slider(0, 100, value=90, step=1, label="图片质量")
+                    fields["image_scale"] = gr.Slider(.25, 2, value=1, step=.25, label="图片缩放倍数")
+            with gr.Accordion("人脸选择与局部蒙版", open=False):
+                fields["selector_mode"] = gr.Radio(
+                    [("最大人脸", "one"), ("匹配参考脸", "reference"), ("全部人脸", "many")],
+                    value=DEFAULT_SELECTOR_MODE, label="处理对象",
+                    info="参考模式固定使用全片首帧的人脸。" if video else "参考模式匹配与选中人脸相似的对象。")
+                fields["mask_mode"] = gr.Dropdown(
+                    choices=list(zip(["矩形", "矩形与遮挡", "矩形与面部区域", "矩形、遮挡与面部区域"], MASK_TYPES)),
+                    value="box", label="蒙版类型", info="遮挡蒙版可减少手和头发遮住面部时的穿帮。")
+                fields["mouth_mode"] = gr.Radio(MOUTH_MODE_CHOICES, value=DEFAULT_MOUTH_MODE,
+                                                 label="嘴部处理方式")
+            with gr.Accordion("高级设置 · 检测、跟踪与人脸增强", open=False):
+                fields.update(build_pipeline_controls())
+                fields["detector_model"].change(on_detector_model_change, fields["detector_model"],
+                    fields["detector_size"], queue=False, show_progress="hidden", api_name=False)
+            enabled = gr.Checkbox(value=True, interactive=ALLOW_NSFW_TOGGLE, label="启用敏感内容过滤（推荐）",
+                                  info="请仅处理获得明确授权的成年人素材。" if ALLOW_NSFW_TOGGLE
+                                  else "当前环境已强制开启内容过滤。")
+        with gr.Column(scale=2, min_width=270):
+            gr.Markdown("### 3　处理与导出")
+            if video:
+                limit = "2 小时" if MAX_VIDEO_SECONDS == 7200 else _format_duration(MAX_VIDEO_SECONDS)
+                gr.Markdown(f"最长 **{limit}**，自动分段并合并为 MP4。"
+                            "中断后重新选择相同文件并保持参数一致，即可从已保存的片段继续。")
+            else:
+                gr.Markdown("输出为 PNG 图片。首次使用新模型时需要联网下载权重。")
+            with gr.Row():
+                start = gr.Button("开始处理 / 续跑" if video else "开始处理图片",
+                                  variant="primary", elem_classes=["run"], scale=2, min_width=155)
+                if video:
+                    pause = gr.Button("暂停任务", scale=1, min_width=100)
+            status = gr.Textbox(label="任务状态", value="等待提交", interactive=False, lines=1, max_lines=3)
+            if video:
+                pause.click(request_pause, inputs=None, outputs=status, queue=False,
+                            show_progress="hidden", api_name=False)
+                output = gr.Video(label="成片预览与下载", interactive=False, height=250,
+                                  show_share_button=False, show_download_button=True)
+            else:
+                output = gr.Image(label="图片预览与下载", type="filepath", interactive=False,
+                                  height=300, show_share_button=False)
+            log = gr.Textbox(label="运行记录", interactive=False, lines=7, max_lines=10,
+                              placeholder="处理时会在这里显示进度。", autoscroll=True)
+        start.click(_handler(kind, list(fields)), inputs=[source, target, enabled, *fields.values()],
+                    outputs=[output, status, log], concurrency_id="renderer", concurrency_limit=1,
+                    show_progress="hidden", api_name=False)
 
 
 def build_demo() -> gr.Blocks:
-    nsfw_value = True
-    nsfw_interactive = ALLOW_NSFW_TOGGLE
-    nsfw_info = NSFW_INFO if ALLOW_NSFW_TOGGLE else "Bu Space-də NSFW filtri həmişə aktivdir."
-
-    if _SETUP_READY:
-        prefetch_text = ", ".join(f"`{model}`" for model in PREFETCH_MODELS)
-        setup_banner = (
-            f"🟢 {_SETUP_MESSAGE} İlkin olaraq {prefetch_text} və ortaq modellər fonda endirilir; "
-            "digər modellər seçilib istifadə edilən an avtomatik endirilir."
-        )
-    else:
-        setup_banner = f"🔴 {_SETUP_MESSAGE}"
-
-    if IS_GPU:
-        device_label = f"GPU ({GPU_NAME or 'CUDA'})"
-    else:
-        device_label = "CPU"
-    info_line = (
-        f"**Cihaz:** {device_label} · **Provayder:** `{', '.join(EXECUTION_PROVIDERS)}` · "
-        f"**Maks. video:** {MAX_VIDEO_SECONDS:.0f} san · **Thread:** {EXECUTION_THREAD_COUNT} · "
-        f"**Log:** `{FACEFUSION_LOG_LEVEL}` · **FaceFusion:** {FACEFUSION_VERSION}"
+    import html
+    device = html.escape(GPU_NAME or ("NVIDIA · CUDA" if IS_GPU else "CPU"))
+    theme = gr.themes.Soft(primary_hue="teal", secondary_hue="slate", neutral_hue="slate",
+                           font=["Noto Sans CJK SC", "sans-serif"], font_mono=["monospace"]).set(
+        button_primary_background_fill="#087e75", button_primary_background_fill_hover="#05665f",
+        block_label_text_color="#0f766e", block_label_background_fill="#e2f5f0",
+        body_text_color_subdued="#52657a", color_accent="#087e75",
+        body_background_fill="#f4f7fa", block_background_fill="#ffffff",
+        body_background_fill_dark="#0f172a", block_background_fill_dark="#1e293b",
     )
-
-    with gr.Blocks(title="FaceFusion Space (L4 Ready)", theme=gr.themes.Soft()) as demo:
-        gr.Markdown("# 🎭 FaceFusion — üz dəyişdirmə\nŞəkil və ya videoda üzü əvəz edin. Real-vaxt loglar və qalan faiz göstəricisi aktivdir.")
-        gr.Markdown(setup_banner)
-        gr.Markdown(info_line)
-
-        with gr.Accordion("⚠️ İstifadə qaydaları və məsuliyyət (mütləq oxuyun)", open=False):
-            gr.Markdown(USAGE_RULES)
-
-        with gr.Accordion(f"📋 Bütün modellər — ölçü və lisenziyalar ({len(MODEL_ORDER)} model)", open=False):
-            gr.Markdown(build_model_table())
-
+    with gr.Blocks(title="FaceFusion 中文工作台", theme=theme,
+                   js=CHINESE_JS, css=CSS, analytics_enabled=False) as demo:
+        gr.HTML(f"""<header id="banner"><div><h1><span>FaceFusion</span> 中文工作台</h1>
+        <small>本地处理　·　自动保存断点　·　保留原片音轨</small></div>
+        <div id="device">{device}　/　{EXECUTION_THREAD_COUNT} 线程</div></header>""")
         with gr.Tabs():
-            with gr.Tab("🖼️ Şəkil"):
-                with gr.Row():
-                    img_source = gr.Image(
-                        label="Mənbə üz (source) — kimin üzü götürülür",
-                        type="filepath",
-                        sources=["upload", "clipboard"],
-                        height=320,
-                    )
-                    img_target = gr.Image(
-                        label="Hədəf şəkil (target) — üzün əvəz olunacağı şəkil",
-                        type="filepath",
-                        sources=["upload", "clipboard"],
-                        height=320,
-                    )
-                with gr.Row():
-                    with gr.Column():
-                        img_model = gr.Dropdown(
-                            choices=model_choices(),
-                            value=DEFAULT_MODEL,
-                            label=f"Model (bütün {len(MODEL_ORDER)} FaceFusion modeli)",
-                            info="İlk istifadədə seçilmiş model avtomatik endirilir.",
-                        )
-                        img_boost = gr.Dropdown(
-                            choices=MODEL_BOOSTS[DEFAULT_MODEL],
-                            value=MODEL_DEFAULT_BOOST[DEFAULT_MODEL],
-                            label="Pixel boost",
-                            info="Böyük dəyər = daha yüksək keyfiyyət, daha yavaş emal.",
-                        )
-                    with gr.Column():
-                        img_selector = gr.Dropdown(
-                            choices=SELECTOR_MODES,
-                            value=DEFAULT_SELECTOR_MODE,
-                            label="Üz seçimi (face selector)",
-                            info=SELECTOR_MODE_INFO,
-                        )
-                        img_mask = gr.Dropdown(
-                            choices=list(MASK_TYPES.keys()),
-                            value="box",
-                            label="Mask tipi",
-                            info=MASK_INFO,
-                        )
-                    with gr.Column():
-                        img_mouth = gr.Dropdown(
-                            choices=MOUTH_MODE_CHOICES,
-                            value=DEFAULT_MOUTH_MODE,
-                            label="Ağız və dodaqlar",
-                            info=MOUTH_INFO,
-                        )
-                        img_quality = gr.Slider(0, 100, value=90, step=1, label="Çıxış keyfiyyəti")
-                        img_scale = gr.Slider(0.25, 2.0, value=1.0, step=0.25, label="Çıxış ölçüsü (scale)")
-                img_model_info = gr.Markdown(model_info_markdown(DEFAULT_MODEL))
-                with gr.Accordion("⚙️ Detektor, landmarker, enhancer və tracker parametrləri", open=True):
-                    img_pipe = build_pipeline_controls()
-                img_nsfw = gr.Checkbox(
-                    value=nsfw_value,
-                    label=NSFW_LABEL,
-                    info=nsfw_info,
-                    interactive=nsfw_interactive,
-                )
-                img_button = gr.Button("Şəkli dəyişdir", variant="primary")
-                with gr.Row():
-                    img_output = gr.Image(label="Nəticə", type="filepath", height=420, interactive=False)
-                    with gr.Column():
-                        img_status = gr.Markdown("Hələ heç nə emal olunmayıb.")
-                        img_logs = gr.Textbox(
-                            label="Canlı proses logları (yükləmə, extract, faiz)",
-                            lines=12,
-                            max_lines=20,
-                            interactive=False,
-                            autoscroll=True,
-                        )
-
-            with gr.Tab("🎬 Video"):
-                with gr.Row():
-                    vid_source = gr.Image(
-                        label="Mənbə üz (source) — kimin üzü götürülür",
-                        type="filepath",
-                        sources=["upload", "clipboard"],
-                        height=320,
-                    )
-                    vid_target = gr.Video(label="Hədəf video (target)", sources=["upload"], height=320)
-                with gr.Row():
-                    with gr.Column():
-                        vid_model = gr.Dropdown(
-                            choices=model_choices(),
-                            value=DEFAULT_MODEL,
-                            label=f"Model (bütün {len(MODEL_ORDER)} FaceFusion modeli)",
-                            info="İlk istifadədə seçilmiş model avtomatik endirilir.",
-                        )
-                        vid_boost = gr.Dropdown(
-                            choices=MODEL_BOOSTS[DEFAULT_MODEL],
-                            value=MODEL_DEFAULT_BOOST[DEFAULT_MODEL],
-                            label="Pixel boost",
-                            info="Böyük dəyər = daha yüksək keyfiyyət, daha yavaş emal.",
-                        )
-                    with gr.Column():
-                        vid_selector = gr.Dropdown(
-                            choices=SELECTOR_MODES,
-                            value=DEFAULT_SELECTOR_MODE,
-                            label="Üz seçimi (face selector)",
-                            info=SELECTOR_MODE_INFO,
-                        )
-                        vid_mask = gr.Dropdown(
-                            choices=list(MASK_TYPES.keys()),
-                            value="box",
-                            label="Mask tipi",
-                            info=MASK_INFO,
-                        )
-                    with gr.Column():
-                        vid_mouth = gr.Dropdown(
-                            choices=MOUTH_MODE_CHOICES,
-                            value=DEFAULT_MOUTH_MODE,
-                            label="Ağız və dodaqlar",
-                            info=MOUTH_INFO,
-                        )
-                        vid_quality = gr.Slider(0, 100, value=80, step=1, label="Video keyfiyyəti")
-                        vid_fps = gr.Dropdown(
-                            choices=VIDEO_FPS_CHOICES,
-                            value="Orijinal",
-                            label="Çıxış FPS",
-                            info="L4 GPU-da Orijinal və ya 24/30 FPS rahat işləyir.",
-                        )
-                vid_model_info = gr.Markdown(model_info_markdown(DEFAULT_MODEL))
-                with gr.Accordion("⚙️ Detektor, landmarker, enhancer və tracker parametrləri", open=True):
-                    vid_pipe = build_pipeline_controls()
-                vid_nsfw = gr.Checkbox(
-                    value=nsfw_value,
-                    label=NSFW_LABEL,
-                    info=nsfw_info,
-                    interactive=nsfw_interactive,
-                )
-                vid_button = gr.Button("Videonu dəyişdir", variant="primary")
-                with gr.Row():
-                    vid_output = gr.Video(label="Nəticə", interactive=False)
-                    with gr.Column():
-                        vid_status = gr.Markdown(
-                            f"Hələ heç nə emal olunmayıb. Qeyd: video maksimum {MAX_VIDEO_SECONDS:.0f} saniyə ola bilər."
-                        )
-                        vid_logs = gr.Textbox(
-                            label="Canlı proses logları (yükləmə, extract, faiz)",
-                            lines=12,
-                            max_lines=20,
-                            interactive=False,
-                            autoscroll=True,
-                        )
-
-        img_model.change(fn=on_model_change, inputs=[img_model], outputs=[img_boost, img_model_info])
-        vid_model.change(fn=on_model_change, inputs=[vid_model], outputs=[vid_boost, vid_model_info])
-        img_pipe["detector_model"].change(
-            fn=on_detector_model_change,
-            inputs=[img_pipe["detector_model"]],
-            outputs=[img_pipe["detector_size"]],
-        )
-        vid_pipe["detector_model"].change(
-            fn=on_detector_model_change,
-            inputs=[vid_pipe["detector_model"]],
-            outputs=[vid_pipe["detector_size"]],
-        )
-
-        img_button.click(
-            fn=handle_image,
-            inputs=[
-                img_source, img_target, img_model, img_boost, img_selector, img_mask, img_mouth,
-                img_pipe["detector_model"], img_pipe["detector_size"], img_pipe["detector_score"],
-                img_pipe["detector_angles"], img_pipe["tracker_score"], img_pipe["landmarker_model"],
-                img_pipe["enhancer_model"], img_pipe["expression_model"], img_pipe["reference_distance"],
-                img_pipe["temporal_consistency"], img_pipe["identity_lock"],
-                img_pipe["texture_strength"], img_pipe["color_match"], img_pipe["mask_feather"],
-                img_quality, img_scale, img_nsfw,
-            ],
-            outputs=[img_output, img_status, img_logs],
-        )
-        vid_button.click(
-            fn=handle_video,
-            inputs=[
-                vid_source, vid_target, vid_model, vid_boost, vid_selector, vid_mask, vid_mouth,
-                vid_pipe["detector_model"], vid_pipe["detector_size"], vid_pipe["detector_score"],
-                vid_pipe["detector_angles"], vid_pipe["tracker_score"], vid_pipe["landmarker_model"],
-                vid_pipe["enhancer_model"], vid_pipe["expression_model"], vid_pipe["reference_distance"],
-                vid_pipe["temporal_consistency"], vid_pipe["identity_lock"],
-                vid_pipe["texture_strength"], vid_pipe["color_match"], vid_pipe["mask_feather"],
-                vid_quality, vid_fps, vid_nsfw,
-            ],
-            outputs=[vid_output, vid_status, vid_logs],
-        )
-
+            with gr.Tab("视频处理"):
+                _tab("video")
+            with gr.Tab("图片处理"):
+                _tab("image")
+            with gr.Tab("模型与使用说明"):
+                gr.Markdown(USAGE_RULES)
+                gr.Markdown("### 模型列表")
+                gr.Markdown(build_model_table())
+                gr.Markdown("首次使用时按需下载模型。模型名称、作者和许可专名保留原文，请在使用前确认授权范围。")
     return demo
 
 
-# --------------------------------------------------------------------------
-# Entrypoint
-# --------------------------------------------------------------------------
+def main():
+    parser = argparse.ArgumentParser(description="启动 FaceFusion 中文工作台")
+    parser.add_argument("--prefetch", action="store_true", help="启动时在后台预加载默认模型")
+    args = parser.parse_args()
+    os.umask(0o077)
+    DATA_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if args.prefetch:
+        start_prefetch()
+    demo = build_demo()
+    demo.queue(max_size=8).launch(
+        server_name=os.environ.get("GRADIO_SERVER_NAME", "127.0.0.1"),
+        server_port=int(os.environ.get("PORT", "7860")), share=False, show_api=False,
+        allowed_paths=[str(OUTPUT_DIR)], blocked_paths=[str(JOBS_DIR), str(RUNTIME_ROOT), str(WORK_ROOT)],
+        enable_monitoring=False, show_error=False, ssr_mode=False,
+    )
 
-try:
-    ensure_facefusion()
-    start_prefetch()
-except Exception as startup_exc:  # noqa: BLE001
-    _safe_print(f"[startup] {startup_exc}")
-
-demo = build_demo()
 
 if __name__ == "__main__":
-    demo.queue(default_concurrency_limit=1, max_size=32)
-    demo.launch(
-        server_name="0.0.0.0",
-        server_port=int(os.environ.get("PORT", "7860")),
-        allowed_paths=[str(OUTPUT_DIR), str(WORK_ROOT)],
-        show_error=True,
-    )
+    main()
