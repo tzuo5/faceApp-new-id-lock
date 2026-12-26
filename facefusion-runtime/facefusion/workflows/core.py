@@ -1,3 +1,4 @@
+import os
 from typing import List
 
 import numpy
@@ -33,7 +34,9 @@ def clear() -> ErrorCode:
 
 def conditional_get_reference_vision_frame() -> VisionFrame:
 	if state_manager.get_item('workflow_mode') == 'image-to-video':
-		return read_static_video_frame(state_manager.get_item('target_path'), state_manager.get_item('reference_frame_number'))
+		# Keep the same reference person across independently processed segments.
+		reference_path = os.environ.get('FF_ZH_REFERENCE_VIDEO') or state_manager.get_item('target_path')
+		return read_static_video_frame(reference_path, state_manager.get_item('reference_frame_number'))
 	return read_static_image(state_manager.get_item('target_path'))
 
 
